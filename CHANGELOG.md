@@ -34,6 +34,9 @@ Brings CHT up to date with the CO2.1 server's network code as of v3.1.97.
   receive buffer and the next read lands right after it, so there's no second buffer and no joining copy. A pipeline
   whose `MaxPacketSize` is bigger than `ReceiveBufferSize` is now refused with a clear log line, since the biggest
   packet has to fit in the buffer; that also guarantees the next read always has room.
+- **Login password helper** (idea from Comet, checked against CO2.1). `Rc5` and `ConquerPassword` read the 16 byte
+  password field of the 1086 login packet (and write it, for test clients). The key schedule is made once and shared
+  safely by every thread, nothing is unsafe code, and the decrypted bytes are wiped once the string is made.
 - **Docs that say why.** New [docs/DESIGN.md](docs/DESIGN.md) goes through each piece (ciphers, reads, framing,
   accepts, sends, closing, limits): what it does, why it's built that way and which CO2.1 version it comes from.
   The README, INTEGRATION and PROTOCOL pages cover the secure ports, and the sample server opens them with
