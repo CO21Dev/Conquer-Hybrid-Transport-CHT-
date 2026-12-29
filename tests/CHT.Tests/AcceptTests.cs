@@ -6,12 +6,15 @@ namespace CHT.Tests;
 
 public class AcceptTests
 {
-    // everyone reconnecting at once after a restart: hundreds of clients are already waiting in the backlog when
+    // everyone reconnecting at once after a restart: a crowd of clients is already waiting in the backlog when
     // accepting starts. All of them get in, roughly in the order they arrived, and all are let go again afterwards
     [Fact]
     public void Reconnect_rush_is_taken_in_order_without_nesting()
     {
-        const int players = 600;
+        // Windows keeps at most about 200 connections waiting in a listen queue and refuses the rest, whatever the
+        // backlog asks for, so the rush is smaller there
+        var players = OperatingSystem.IsWindows() ? 150 : 600;
+        var first = players / 6;
         using var server = TestKit.NewServer(o => new ChtServerOptions
         {
             Name = o.Name, EndPoint = o.EndPoint, ListenCheckSeconds = 0, Log = o.Log,
@@ -34,10 +37,10 @@ public class AcceptTests
             TestKit.WaitFor(() => { lock (order) return order.Count == players; }, 20000);
 
             // several are set up at once on the pool, so neighbours can swap places: the average is what counts
-            var firstHundred = peers.Take(100).Select(p => ((IPEndPoint)p.LocalEndPoint!).Port).ToHashSet();
+            var earliest = peers.Take(first).Select(p => ((IPEndPoint)p.LocalEndPoint!).Port).ToHashSet();
             double place;
-            lock (order) place = Enumerable.Range(0, players).Where(i => firstHundred.Contains(order[i])).Average();
-            Assert.True(place < 150, "the first 100 to arrive were set up at place " + (int)place + " on average");
+            lock (order) place = Enumerable.Range(0, players).Where(i => earliest.Contains(order[i])).Average();
+            Assert.True(place < players / 4, "the first " + first + " to arrive were set up at place " + (int)place + " on average");
         }
         finally
         {
