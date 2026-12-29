@@ -28,7 +28,8 @@ public class SendQueueTests
     {
         using var server = TestKit.NewServer();
         ChoppyConnection? connection = null;
-        server.NewConnection = (socket, remote) => connection = new ChoppyConnection(server, socket, remote);
+        server.NewConnection = (socket, remote) => new ChoppyConnection(server, socket, remote);
+        server.OnConnect = c => connection = (ChoppyConnection)c; // after the pipeline (and its cipher) is in place
         server.PipelineFactory = _ => new PacketPipeline(ConquerFramer.Game, NewCipher(), null);
         server.Start();
         using var s = TestKit.Connect(server);
@@ -69,7 +70,8 @@ public class SendQueueTests
     {
         using var server = TestKit.NewServer();
         ChoppyConnection? connection = null;
-        server.NewConnection = (socket, remote) => connection = new ChoppyConnection(server, socket, remote);
+        server.NewConnection = (socket, remote) => new ChoppyConnection(server, socket, remote);
+        server.OnConnect = c => connection = (ChoppyConnection)c;
         server.Start();
         using var s = TestKit.Connect(server);
         TestKit.WaitFor(() => connection != null);
