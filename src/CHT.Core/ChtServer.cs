@@ -10,6 +10,12 @@ namespace CHT;
 /// A listening port. Accepts clients (through the <see cref="Guard"/>), hands out their reads and tells you when they
 /// connect and disconnect. One per port: login, game and so on.
 /// </summary>
+/// <remarks>
+/// Accepting reuses one operation per listening socket and takes a waiting crowd in a loop; each new client is set up on
+/// the thread pool so a key exchange never holds up the next accept. Every <see cref="ChtServerOptions.ListenCheckSeconds"/>
+/// the server connects to its own port to prove it still accepts, and reopens it if not. With
+/// <see cref="ChtServerOptions.Certificate"/> set it is a TLS port. docs/DESIGN.md explains each choice.
+/// </remarks>
 public sealed class ChtServer : IDisposable
 {
     private const int ProbeConnectMs = 5000, ProbeAcceptMs = 10000;

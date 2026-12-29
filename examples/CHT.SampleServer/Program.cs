@@ -43,7 +43,29 @@ game.OnDisconnect = client => Console.WriteLine($"[game] {client} gone ({client.
 
 login.Start();
 game.Start();
-Console.WriteLine("Listening on 9958 (login) and 5816 (game). Enter to stop.");
+Console.WriteLine("Listening on 9958 (login) and 5816 (game).");
+
+// with --secure, also the TLS ports (docs/SECURE-PORTS.md): the same handlers, no Conquer cipher inside
+ChtServer? secureLogin = null, secureGame = null;
+if (args.Contains("--secure"))
+{
+    var key = ChtServerKey.LoadOrCreate(AppContext.BaseDirectory);
+    secureLogin = new ChtServer(new ChtServerOptions { Name = "Login (secure)", EndPoint = new IPEndPoint(IPAddress.Any, 9965), Certificate = key })
+    {
+        PipelineFactory = ConquerPipelines.SecureLogin, OnPacket = login.OnPacket, OnDisconnect = login.OnDisconnect,
+    };
+    secureGame = new ChtServer(new ChtServerOptions { Name = "Game (secure)", EndPoint = new IPEndPoint(IPAddress.Any, 5817), Certificate = key })
+    {
+        PipelineFactory = c => ConquerPipelines.SecureGame(c), OnPacket = game.OnPacket, OnDisconnect = game.OnDisconnect,
+    };
+    secureLogin.Start();
+    secureGame.Start();
+    Console.WriteLine($"Also on 9965 and 5817 over TLS. Client pin: {ChtServerKey.Pin(key)}");
+}
+
+Console.WriteLine("Enter to stop.");
 Console.ReadLine();
+secureGame?.Shutdown(TimeSpan.FromSeconds(5));
+secureLogin?.Shutdown(TimeSpan.FromSeconds(5));
 game.Shutdown(TimeSpan.FromSeconds(5));
 login.Shutdown(TimeSpan.FromSeconds(5));

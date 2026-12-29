@@ -5,6 +5,19 @@ using System.Net.Sockets;
 namespace CHT;
 
 /// <summary>One TCP connection: reads, an ordered send queue, and close-once handling.</summary>
+/// <remarks>
+/// <para>
+/// Life of a connection: the server accepts it, runs <see cref="ChtServer.OnConnect"/> and the pipeline's handshake,
+/// then starts reading. Each read goes through the <see cref="Pipeline"/> (or to <see cref="ChtServer.OnReceive"/>),
+/// one at a time and in order. <see cref="Send"/> may be called from any thread. When it closes, for whatever reason
+/// and however many threads notice, <see cref="ChtServer.OnDisconnect"/> runs once, on a pool thread, after any packet
+/// of this client that was being handled has finished.
+/// </para>
+/// <para>
+/// Reads use one <see cref="SocketAsyncEventArgs"/> for the connection's whole life and sends go through one write loop,
+/// so a busy connection makes no garbage per packet. docs/DESIGN.md explains each choice.
+/// </para>
+/// </remarks>
 public class ChtConnection
 {
     private readonly ChtServer? _server;

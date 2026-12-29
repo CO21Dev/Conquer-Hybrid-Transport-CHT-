@@ -1,0 +1,123 @@
+# Why CHT is built the way it is
+
+Some of what CHT does can look old at first glance: Begin/End-looking socket code, a 1990s cipher, a 511 bit key
+exchange, hand-written loops instead of a networking framework. Most of it is either what the Conquer client demands,
+or a choice that was measured on a live server and kept because it held up. This page goes through each piece: what
+it does, why it's done that way, and where it came from in the CO2.1 server, so you can check it against code that
+runs with players.
+
+## The ciphers: the client decides
+
+| Piece | What it is | Why it's here |
+| --- | --- | --- |
+| `AuthCipher` | XOR with two fixed 256 byte tables and a counter | The login port of every Conquer client speaks it. |
+| `BlowfishCfb64` | Blowfish in 64 bit CFB mode | The game port of the 5017+ clients speaks it, byte for byte like OpenSSL's `BF_cfb64_encrypt`. |
+| `DhKeyExchange` | Diffie-Hellman over a fixed 512 bit prime | The game client's key exchange. The prime and the packet layout are in the client. |
+
+None of these is a choice a server gets to make: change any of them and the client can't talk to you. They keep the
+two ends in step; they are **not** what protects your players. The keys are the same in every client and nothing
+proves to the client which server it reached.
+
+What CHT does about that is the **secure port** (CO2.1 v3.1.53): the same packets inside TLS 1.2/1.3, with the
+client trusting one pinned server key. Inside TLS no Conquer cipher runs at all. That needs an updated client, so it
+runs beside the plain ports until every player has updated. See [SECURE-PORTS.md](SECURE-PORTS.md).
+
+What *is* up to us is how fast and safe the old ciphers run:
+
+- **Blowfish works whole blocks** (CO2.1 v3.1.29). The bytes that finish an open block, then whole 8 byte blocks with
+  the running block in two registers, then the bytes that open a new block. The key tables are read through
+  references, since every index is in range by construction and the bounds checks were pure cost. About 30% faster
+  encrypting and 50 to 60% faster decrypting than the byte-at-a-time loop, with identical output (a test checks it
+  against that loop with random keys, IVs and split points, and against a published Blowfish test vector at start-up).
+- **No native OpenSSL.** Older Conquer sources call a 32 bit `libeay32.dll` from 2008 through a wrapper, which a
+  64 bit server can't load and which made new arrays for every call. CHT's Blowfish and key exchange are plain C#,
+  work in place and make no arrays. The key exchange gives the client exactly what OpenSSL 0.9.8 gave it.
+- **Client key checks.** A client public key that isn't hex or is outside 2..P-2 is refused (OpenSSL refused those
+  too), and every length in the client's key packet is checked before it's used.
+
+## Reading: one operation, reused, never nested
+
+Each connection reads with one `SocketAsyncEventArgs` it keeps for its whole life (CO2.1 v3.1.29).
+
+- **Why not `BeginReceive`/`EndReceive`:** those make new objects on every read for the garbage collector to clean up.
+  With 1,000 players reading many times a second, that's collection pauses everyone feels as lag.
+- **Why not `async`/`await` on a `NetworkStream` or `System.IO.Pipelines`:** both are good, general tools. For a
+  receive path that decrypts in place and copies out packets, `SocketAsyncEventArgs` is the lowest level .NET offers
+  and costs nothing per read. CHT does use `await` where it fits: the send loop and the TLS read loop.
+- **Reads that finish at once are handled in a loop, not in a callback.** A client that keeps the socket full makes
+  every read finish at once. Handled from the callback, each read nests inside the last until the thread runs out of
+  stack and the whole server dies. In a loop, the stack stays flat however fast the client sends.
+- **The read buffer is used in place.** The next read starts only after this one is handled, so the pipeline decrypts
+  the connection's own buffer and copies out whole packets. No array per read.
+
+## Decrypt first, then cut into packets
+
+The Conquer ciphers cover the length header too, so the length can't be read until the bytes are decrypted.
+`PacketPipeline` does it in this order:
+
+1. If the key exchange isn't done, the handshake takes the bytes that belong to it, decrypts only those with the
+   starting key, and switches keys. The client doesn't wait for an answer, so whatever follows in the same read is
+   already under the new key (CO2.1 v2.48).
+2. The rest of the read is decrypted in place.
+3. The framer reads lengths and cuts out whole packets. A half packet is kept, in an array made once per connection,
+   and joined with the next read. Before this, many sources dropped the player when TCP split a packet.
+4. Each whole packet goes to `OnPacket`. If that packet kicked the player, the rest of the read is ignored.
+
+A length that's too small, too big or never arrives closes the connection as a protocol violation. A stream cipher
+can't skip bytes, so there's no "drop the bad packet and carry on".
+
+## Accepting: a crowd at once, without falling over
+
+- **One accept operation per listening socket**, reused for every client (CO2.1 v3.1.29). Clients already waiting are
+  taken in a loop, first come first served. Before, each waiting client was accepted inside the call for the last one:
+  CO2.1 measured 1,000 waiting connections at 679 ms and 3,003 nested calls, and 32 ms and 6 calls after. Enough of
+  them overflowed the stack.
+- **Each new client is set up on the thread pool** (CO2.1 Rev 58), so a key exchange never holds up the next accept,
+  and a backlog of 1,000 lets a crowd reconnect after a restart.
+- **Errors are sorted.** A client that gave up before we picked it up is normal. A closed listener is reopened.
+  Anything else (no sockets or memory left) waits a second before the next try instead of failing again at once.
+- **The listen check** (CO2.1 Rev 88). Every 30 seconds the server connects to its own port from 127.0.0.1 and checks
+  the accept loop picks it up. If it doesn't, the reason is logged and the port is reopened. Without it, a listener
+  that stopped accepting stayed that way silently: players online were fine, nobody new could log in.
+
+## Sending: one queue, one loop, in cipher order
+
+- **Encrypt and queue under one lock** (`SendLock`). Blowfish CFB is a stream: the client decrypts bytes in exactly the
+  order the server encrypted them. If two threads could encrypt in one order and hit the socket in the other, the
+  client's cipher falls out of step for good and every later packet is garbage. So encrypting and queueing happen
+  together.
+- **One write loop per connection** (CO2.1 v3.1.92, `OutgoingQueue`). Batches wait in order; a single `async` loop
+  writes them with `Socket.SendAsync`, which reuses its operation inside the socket, so a send makes no garbage. There's
+  never a second loop, so batches can't mix on the wire. A write that finishes at once carries on in the same loop.
+- **Partial writes are finished** (CO2.1 v2.48). A socket can take part of a batch. The rest goes out next, before
+  anything else. Cutting it off is the other way the client's cipher falls out of step.
+- **A client that stops reading is dropped** once 1 MB waits for it. Otherwise one stuck client grows the server's
+  memory without limit.
+- **Batch per tick.** Send a player's packets for one tick in one `Send` call: one encryption pass, one socket write.
+  A stream cipher encrypts a batch to the same bytes as the packets one by one.
+
+## Closing: once, at the right moment, without losing the last packet
+
+- **The disconnect event fires once**, however many threads notice the dead socket at the same moment (a read, a send
+  and a kick often do).
+- **Never while a packet of that client is still being handled.** The connection marks itself busy while a read is
+  handled; the event waits for it. Otherwise the host could save and remove a player while one of its packets runs.
+- **Always on a thread pool thread**, never inside your `Send` or `Disconnect`. A failed send can happen inside `Send`
+  with `SendLock` and your own locks held; calling your handler there could hang both threads.
+- **`DisconnectAfterSend` half-closes** and waits up to 2 seconds for the client to hang up. Closing a socket with
+  unread data in it sends a reset, and Windows can throw away the last packet before the client reads it: that's how
+  kick messages went missing. Whatever the client sends after the kick is thrown away.
+- **`Shutdown` waits for your disconnect handlers**, so players are saved before it returns.
+
+## Limits, built in
+
+Per-address open connections, new connections per minute with a block, a total cap, an idle check for connections
+that never finish logging in, and an optional silence timeout. Your own PC and the LAN skip them by default, so you
+can test with several clients. These come from CO2.1's security audits (Rev 44, Rev 97): before them, one address
+could slowly open connections until the server ran out of sockets.
+
+## What CHT leaves to you
+
+Everything above the packet: what a packet means, accounts, characters, the game loop, which thread runs a handler.
+`OnPacket` runs on a network thread; queue the packet for your game loop if your handlers aren't thread safe (most
+aren't). [INTEGRATION.md](INTEGRATION.md) shows how.

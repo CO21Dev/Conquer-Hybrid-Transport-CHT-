@@ -186,6 +186,13 @@ Two things to watch for. If `OnDisconnect` only queues the save on your game loo
 exit. And don't call `Shutdown` from a packet handler or while holding a lock your `OnDisconnect` needs, because it would
 be waiting for itself.
 
+## 11. Secure ports (optional)
+
+To protect logins, run TLS ports beside the plain ones: the same handlers, `Certificate = ChtServerKey.LoadOrCreate(...)`
+in the options, and `ConquerPipelines.SecureLogin` / `SecureGame` as the pipelines. Clients need an update with your
+pin. When every player has it, set `RefuseNew = true` on the plain ports. [SECURE-PORTS.md](SECURE-PORTS.md) has the
+whole thing, client side included.
+
 ## Before you go live
 
 - [ ] Log in and play on your client with the new login port, then the new game port.

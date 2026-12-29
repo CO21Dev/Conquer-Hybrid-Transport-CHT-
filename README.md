@@ -6,7 +6,7 @@ with whole decrypted packets.
 
 This is the network code from my CO2.1 server (5065 client), pulled out into its own library so other emulators can use
 it. Version 1 was a fresh rewrite that turned out to have a bunch of issues, so v2 goes back to the code that has
-actually been running with players and builds on that.
+actually been running with players and builds on that. 2.1 brings it level with the CO2.1 server as of v3.1.97.
 
 ## What it does
 
@@ -25,7 +25,15 @@ actually been running with players and builds on that.
 - The disconnect event fires once, never while a packet from that same client is still being handled, and never from
   inside your own `Send` call.
 - `Shutdown` waits for your disconnect handlers, so players are saved before it returns.
-- 4 KB receive buffer per connection, pooled send buffers.
+- 4 KB receive buffer per connection, pooled send buffers. Reads, accepts and sends reuse their socket operations,
+  so a busy server makes no garbage per packet.
+- Optional secure ports: the same packets inside TLS, with the client trusting one pinned server key. Old clients
+  keep using the plain ports until everyone has updated. See [docs/SECURE-PORTS.md](docs/SECURE-PORTS.md).
+
+Some of this can look old-fashioned (Blowfish, a 512 bit key exchange, hand-written socket loops). The ciphers are
+what the Conquer client speaks, and the rest was measured on a live server and kept because it held up.
+[docs/DESIGN.md](docs/DESIGN.md) goes through each piece and why. [CHANGELOG.md](CHANGELOG.md) lists what came from
+which CO2.1 version.
 
 ## Requirements
 
@@ -40,8 +48,9 @@ dotnet test tests/CHT.Tests -c Release
 ```
 
 The tests run real sockets on 127.0.0.1: split packets, packed reads, the full key exchange (also one byte at a time),
-the login cipher, 8 threads sending at once, a client that stops reading, the connection limits, stop/start of the
-listener, a client flooding the server, kicks, saving players on shutdown, and a few more.
+the login cipher, 8 threads sending at once (also through a socket that takes a few bytes at a time), a client that
+stops reading, the connection limits, stop/start of the listener, a 600-client reconnect rush, a client flooding the
+server, kicks, saving players on shutdown, logins and game packets over TLS, and a few more.
 
 ## Quick example
 
@@ -64,7 +73,7 @@ game.Start();
 Sending is `client.Send(bytes)`. It encrypts and queues, and returns false if the client is already gone (no
 exceptions to catch when you broadcast to someone who just logged off).
 
-There's a runnable demo in `examples/CHT.SampleServer` that opens 9958 and 5816 and prints what comes in.
+There's a runnable demo in `examples/CHT.SampleServer` that opens 9958 and 5816 and prints what comes in (`--secure` adds the TLS ports 9965 and 5817).
 
 ## Plugging it into your server
 
@@ -77,6 +86,7 @@ your socket class for `ChtServer` / `ChtConnection`.
 | --- | --- | --- | --- |
 | 5017 and up (Blowfish + DH) | XOR cipher | Blowfish, key exchange, `TQClient`/`TQServer` seal | `ConquerPipelines.Login` / `ConquerPipelines.Game` |
 | Older (XOR on both ports) | XOR cipher | XOR cipher, no seal | `ConquerPipelines.Login` / `ConquerPipelines.LegacyGame` |
+| Any of the above, updated for TLS | TLS, no XOR | TLS, no exchange or Blowfish, seal | `ConquerPipelines.SecureLogin` / `ConquerPipelines.SecureGame` |
 
 5065 is what I run. The code it came from has been live on that client; this standalone package has the tests above
 but give it a run on your own client before you put players on it. Newer clients that changed the cipher again

@@ -24,6 +24,8 @@ order, finishing partial sends.
 | `DhKeyExchange` + `GameHandshake` | the game port key exchange (server talks first) |
 | `ConquerFramer.Login` | ushort length at the start, length counts the whole packet |
 | `ConquerFramer.Game` | same, plus the 8 byte seal the length doesn't count |
+| `ChtServerOptions.Certificate` + `ChtServerKey` | a TLS port with a pinned server key ([SECURE-PORTS.md](SECURE-PORTS.md)) |
+| `ConquerPipelines.SecureLogin` / `SecureGame` | the login and game framing inside TLS, with no Conquer cipher |
 
 ## Adding another client version
 
@@ -47,3 +49,4 @@ Fill this in as you test things:
 | Client | Login | Game | Tested |
 | --- | --- | --- | --- |
 | 5065 | XOR, 1 KB max | Blowfish + DH, seal | yes, it's what CO2.1 runs |
+| 5065 with the TLS update | TLS | TLS, seal | in CHT's tests and CO2.1's; not yet with a real client |

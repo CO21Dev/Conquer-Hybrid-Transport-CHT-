@@ -26,6 +26,11 @@ Brings CHT up to date with the CO2.1 server's network code as of v3.1.97.
   go inside it, with no Conquer cipher. `ChtServerKey` makes and keeps the server's key and its pin for clients.
   `ConquerPipelines.SecureLogin` and `SecureGame`, `ChtConnection.Secure`, and `ChtServer.RefuseNew` for retiring the
   plain ports once clients have updated. See [docs/SECURE-PORTS.md](docs/SECURE-PORTS.md).
+- **Docs that say why.** New [docs/DESIGN.md](docs/DESIGN.md) goes through each piece (ciphers, reads, framing,
+  accepts, sends, closing, limits): what it does, why it's built that way and which CO2.1 version it comes from.
+  The README, INTEGRATION and PROTOCOL pages cover the secure ports, and the sample server opens them with
+  `--secure`. Version is now 2.1.0-preview.1.
+- Tests: 28 to 40, passing on .NET 8 and .NET 10.
 
 ## 2.0.0-preview.1
 
