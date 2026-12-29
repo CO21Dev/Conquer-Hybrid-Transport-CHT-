@@ -35,6 +35,9 @@ public class ChtConnection
     private Timer? _closeTimer;
     private long _lastReceived = Environment.TickCount64;
 
+    // which packet worker this connection's packets run on, once it has sent one (see PacketWorkers)
+    internal PacketWorkers.Seat? WorkerSeat;
+
     internal string? CountedIp;
     internal bool CountedTotal;
     internal int Released;

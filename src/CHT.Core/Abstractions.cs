@@ -94,4 +94,6 @@ public enum DisconnectReason
     HandlerError,
     /// <summary>The server is shutting down.</summary>
     Shutdown,
+    /// <summary>Too many of the client's packets were waiting for a <see cref="PacketWorkers"/> worker.</summary>
+    QueueOverflow,
 }

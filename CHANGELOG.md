@@ -37,6 +37,11 @@ Brings CHT up to date with the CO2.1 server's network code as of v3.1.97.
 - **Login password helper** (idea from Comet, checked against CO2.1). `Rc5` and `ConquerPassword` read the 16 byte
   password field of the 1086 login packet (and write it, for test clients). The key schedule is made once and shared
   safely by every thread, nothing is unsafe code, and the decrypted bytes are wiped once the string is made.
+- **Packet workers** (idea from Comet's packet processor). Optional `PacketWorkers`: a few worker threads, each client
+  given to the least busy one so its packets keep their order and never run two at once. Added on top of Comet's: a
+  cap per client (1,000 waiting, then it is dropped with `DisconnectReason.QueueOverflow`), `Finish` to run a logout on
+  the client's own worker after the packet it's running and drop the rest, no garbage per packet, slow packet logging,
+  and `Stop` to finish what's queued on shutdown.
 - **Docs that say why.** New [docs/DESIGN.md](docs/DESIGN.md) goes through each piece (ciphers, reads, framing,
   accepts, sends, closing, limits): what it does, why it's built that way and which CO2.1 version it comes from.
   The README, INTEGRATION and PROTOCOL pages cover the secure ports, and the sample server opens them with

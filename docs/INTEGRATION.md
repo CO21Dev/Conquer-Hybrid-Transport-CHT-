@@ -84,7 +84,23 @@ Older clients that use the XOR cipher on the game port too: use `ConquerPipeline
 `OnPacket` runs on a network thread. Packets from one client always come in order and never two at once, but different
 clients run at the same time.
 
-If your handlers aren't thread safe (most aren't), copy the packet and queue it for your game loop:
+If your handlers aren't thread safe (most aren't), the simplest way is `PacketWorkers`: a few worker threads, each
+client's packets in order on one of them, a cap for clients that flood, and your logout run on the client's own worker
+after its last packet:
+
+```csharp
+var workers = new PacketWorkers((c, packet) => GameHandler.Handle((Player)c.State!, packet), game.Options.Log);
+game.OnPacket = workers.Enqueue;
+game.OnDisconnect = c => workers.Finish(c, c => ((Player)c.State!).Disconnect());
+// on shutdown, after game.Shutdown(...):
+workers.Stop(TimeSpan.FromSeconds(10));
+```
+
+One worker (`workers: 1`) gives you one game thread for everything, like a classic single-threaded server. More
+workers spread clients out, but two clients on different workers can run at the same moment, so anything they share
+(trades, the map) still needs its own lock.
+
+If you already have a game loop, copy the packet and queue it there instead:
 
 ```csharp
 game.OnPacket = (c, packet) =>
