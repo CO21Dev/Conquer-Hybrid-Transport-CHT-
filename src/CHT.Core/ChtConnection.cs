@@ -47,7 +47,11 @@ public class ChtConnection
         _server = server;
         Socket = socket;
         RemoteEndPoint = remoteEndPoint;
-        _buffer = new byte[server.Options.ReceiveBufferSize];
+        // on the pinned object heap: a socket read pins its buffer for as long as it waits, and an idle player's read
+        // waits a long time. Pinned arrays in the normal heap are islands the garbage collector has to work around, and
+        // with hundreds of players that fragments it. Comet avoids this by allocating every buffer up front for a fixed
+        // connection count; the pinned heap gives the same result without reserving memory or capping connections
+        _buffer = GC.AllocateArray<byte>(server.Options.ReceiveBufferSize, pinned: true);
         if (socketReads)
         {
             _receiveArgs = new SocketAsyncEventArgs(unsafeSuppressExecutionContextFlow: true); // nothing to carry between calls
@@ -138,6 +142,7 @@ public class ChtConnection
 
     // the receive buffer, for a subclass that reads itself (only ever one read at a time)
     private protected byte[] ReceiveBuffer => _buffer;
+    internal byte[] ReceiveBufferForTests => _buffer;
 
     private void BeginReceive()
     {

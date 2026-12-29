@@ -26,6 +26,10 @@ Brings CHT up to date with the CO2.1 server's network code as of v3.1.97.
   go inside it, with no Conquer cipher. `ChtServerKey` makes and keeps the server's key and its pin for clients.
   `ConquerPipelines.SecureLogin` and `SecureGame`, `ChtConnection.Secure`, and `ChtServer.RefuseNew` for retiring the
   plain ports once clients have updated. See [docs/SECURE-PORTS.md](docs/SECURE-PORTS.md).
+- **Receive buffers on the pinned heap.** A socket read pins its buffer while it waits, and an idle player's read
+  waits a long time; in the normal heap those pinned buffers fragment memory. Comet solves the same problem by
+  allocating every buffer up front for a fixed connection count. CHT puts each buffer on .NET's pinned object heap
+  instead, which needs no up-front memory and no connection cap.
 - **Docs that say why.** New [docs/DESIGN.md](docs/DESIGN.md) goes through each piece (ciphers, reads, framing,
   accepts, sends, closing, limits): what it does, why it's built that way and which CO2.1 version it comes from.
   The README, INTEGRATION and PROTOCOL pages cover the secure ports, and the sample server opens them with
