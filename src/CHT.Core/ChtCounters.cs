@@ -9,7 +9,7 @@ public sealed class ChtCounters
     public long Connections => Interlocked.Read(ref _connections);
     /// <summary>Connections accepted since start.</summary>
     public long Accepted => Interlocked.Read(ref _accepted);
-    /// <summary>Connections refused by the guard (rate, per-IP or total limit).</summary>
+    /// <summary>Connections refused by the guard (rate, per-IP or total limit) or by <see cref="ChtServer.RefuseNew"/>.</summary>
     public long Refused => Interlocked.Read(ref _refused);
     /// <summary>Bytes received.</summary>
     public long BytesIn => Interlocked.Read(ref _bytesIn);

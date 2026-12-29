@@ -25,6 +25,21 @@ public static class ConquerPipelines
     }
 
     /// <summary>
+    /// Login server on a TLS port (<see cref="ChtServerOptions.Certificate"/>): the same packets as <see cref="Login"/>,
+    /// without the XOR cipher, since TLS already protects them. The client speaks first, as on the plain port.
+    /// </summary>
+    public static PacketPipeline SecureLogin(ChtConnection connection) =>
+        new(ConquerFramer.Login, null, null, maxPacketSize: 1024);
+
+    /// <summary>
+    /// Game server on a TLS port: no key exchange and no Blowfish, since TLS already agreed a key. As soon as the TLS
+    /// handshake is done the client carries on as it would after the key exchange. Framing and the 8 byte seals are
+    /// the same as on the plain game port.
+    /// </summary>
+    public static PacketPipeline SecureGame(ChtConnection connection, int maxPacketSize = 4096) =>
+        new(ConquerFramer.Game, null, null, maxPacketSize);
+
+    /// <summary>
     /// Game server for older patches that use the login XOR cipher on the game port too, with no seal and no exchange.
     /// </summary>
     public static PacketPipeline LegacyGame(ChtConnection connection, int maxPacketSize = 4096) =>

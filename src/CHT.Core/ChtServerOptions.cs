@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 
 namespace CHT;
 
@@ -52,6 +53,15 @@ public sealed class ChtServerOptions
     public TimeSpan ShutdownSaveTimeout { get; init; } = TimeSpan.FromSeconds(30);
     /// <summary>Send small packets at once instead of waiting to fill a segment (CO2.1: on).</summary>
     public bool NoDelay { get; init; } = true;
+    /// <summary>
+    /// Set it to make this a TLS port (CO2.1 v3.1.53): every connection does a TLS 1.2 or 1.3 handshake with this
+    /// certificate before <see cref="ChtServer.OnConnect"/>, and then carries the same packets as a plain port, without
+    /// a Conquer cipher. Use <see cref="ChtServerKey.LoadOrCreate"/> to make and keep one, and give clients its pin.
+    /// Null (the default) is a plain port. See docs/SECURE-PORTS.md.
+    /// </summary>
+    public X509Certificate2? Certificate { get; init; }
+    /// <summary>On a TLS port, a connection that hasn't finished its handshake after this long is closed.</summary>
+    public TimeSpan TlsHandshakeTimeout { get; init; } = TimeSpan.FromSeconds(15);
     /// <summary>Where log lines go.</summary>
     public IChtLog Log { get; init; } = ConsoleChtLog.Instance;
 
@@ -68,6 +78,8 @@ public sealed class ChtServerOptions
         if (ListenCheckSeconds < 0) throw new ArgumentOutOfRangeException(nameof(ListenCheckSeconds));
         if (FlushTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(FlushTimeout));
         if (CloseTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(CloseTimeout));
+        if (TlsHandshakeTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(TlsHandshakeTimeout));
+        if (Certificate != null && !Certificate.HasPrivateKey) throw new ArgumentException("The TLS certificate has no private key.", nameof(Certificate));
         if (ShutdownSaveTimeout < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(ShutdownSaveTimeout));
     }
 }

@@ -24,14 +24,23 @@ public class ChtConnection
     internal int Released;
 
     internal ChtConnection(ChtServer server, Socket socket, IPEndPoint remoteEndPoint)
+        : this(server, socket, remoteEndPoint, socketReads: true)
+    {
+    }
+
+    // socketReads false: a subclass reads some other way (TLS reads through its SslStream) and needs no read operation
+    private protected ChtConnection(ChtServer server, Socket socket, IPEndPoint remoteEndPoint, bool socketReads)
     {
         _server = server;
         Socket = socket;
         RemoteEndPoint = remoteEndPoint;
         _buffer = new byte[server.Options.ReceiveBufferSize];
-        _receiveArgs = new SocketAsyncEventArgs(unsafeSuppressExecutionContextFlow: true); // nothing to carry between calls
-        _receiveArgs.SetBuffer(_buffer, 0, _buffer.Length);
-        _receiveArgs.Completed += (_, _) => ReceiveCompleted();
+        if (socketReads)
+        {
+            _receiveArgs = new SocketAsyncEventArgs(unsafeSuppressExecutionContextFlow: true); // nothing to carry between calls
+            _receiveArgs.SetBuffer(_buffer, 0, _buffer.Length);
+            _receiveArgs.Completed += (_, _) => ReceiveCompleted();
+        }
         _outgoing = new OutgoingQueue(this);
     }
 
@@ -48,6 +57,12 @@ public class ChtConnection
 
     /// <summary>The socket, or null for a connection made with the protected constructor.</summary>
     public Socket? Socket { get; }
+
+    /// <summary>
+    /// True for a connection on a TLS port (<see cref="ChtServerOptions.Certificate"/>). TLS has already encrypted and
+    /// checked its bytes, so its pipeline runs no Conquer cipher (see <c>ConquerPipelines.SecureLogin</c>).
+    /// </summary>
+    public virtual bool Secure => false;
 
     /// <summary>The server that accepted this connection.</summary>
     public ChtServer? Server => _server;
@@ -102,8 +117,14 @@ public class ChtConnection
     internal void SetupDone()
     {
         NotBusy();
-        if (Alive) BeginReceive();
+        if (Alive) StartReading();
     }
+
+    // starts the read loop. The socket one is below; a TLS connection reads through its SslStream instead
+    private protected virtual void StartReading() => BeginReceive();
+
+    // the receive buffer, for a subclass that reads itself (only ever one read at a time)
+    private protected byte[] ReceiveBuffer => _buffer;
 
     private void BeginReceive()
     {
@@ -150,23 +171,7 @@ public class ChtConnection
                 Closed(DisconnectReason.Remote, null);
                 return false;
             }
-            Interlocked.Exchange(ref _lastReceived, Environment.TickCount64);
-            Interlocked.Add(ref server.Counters._bytesIn, length);
-            if (Closing)
-                return true; // on its way out: read and throw away until the client hangs up (see FinishClose)
-            // the next read only starts after this one is handled, so working on _buffer in place is safe
-            Interlocked.Exchange(ref _busy, 1);
-            try
-            {
-                // look again now that we're marked busy: it could have closed (and told the host) just before that
-                if (Alive)
-                    server.HandleRead(this, _buffer, length);
-            }
-            finally
-            {
-                NotBusy();
-            }
-            return Alive;
+            return Received(length);
         }
         catch (Exception e)
         {
@@ -175,6 +180,42 @@ public class ChtConnection
             Disconnect(DisconnectReason.HandlerError, "server: error handling data from the client");
         }
         return false;
+    }
+
+    // hands a finished read of length bytes, in the receive buffer, to the pipeline or OnReceive. true while the
+    // connection is alive and the next read should start. Shared by the socket and the TLS read loops
+    private protected bool Received(int length)
+    {
+        var server = _server!;
+        Interlocked.Exchange(ref _lastReceived, Environment.TickCount64);
+        Interlocked.Add(ref server.Counters._bytesIn, length);
+        if (Closing)
+            return true; // on its way out: read and throw away until the client hangs up (see FinishClose)
+        // the next read only starts after this one is handled, so working on _buffer in place is safe
+        Interlocked.Exchange(ref _busy, 1);
+        try
+        {
+            // look again now that we're marked busy: it could have closed (and told the host) just before that
+            if (Alive)
+                server.HandleRead(this, _buffer, length);
+        }
+        finally
+        {
+            NotBusy();
+        }
+        return Alive;
+    }
+
+    // a subclass's read loop ended or failed: Remote for a normal end, HandlerError (logged) for anything unexpected
+    private protected void ReadFailed(Exception? e)
+    {
+        if (e == null || e is SocketException or ObjectDisposedException or IOException)
+        {
+            Closed(DisconnectReason.Remote, null);
+            return;
+        }
+        _server?.Options.Log.Error("ERROR IN RECEIVE FROM " + this, e);
+        Disconnect(DisconnectReason.HandlerError, "server: error handling data from the client");
     }
 
     private void NotBusy()

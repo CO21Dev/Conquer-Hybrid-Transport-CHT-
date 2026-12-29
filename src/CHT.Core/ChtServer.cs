@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 
 namespace CHT;
 
@@ -45,6 +47,13 @@ public sealed class ChtServer : IDisposable
 
     /// <summary>True while the port is accepting connections.</summary>
     public bool Listening => !_stopped && _socket != null;
+
+    /// <summary>
+    /// True closes every new connection the moment it is accepted; connections already open are not touched. For retiring
+    /// a plain port once every client uses the TLS one (CO2.1's OLD_LOGIN=0), without closing the port itself.
+    /// </summary>
+    public bool RefuseNew { get => _refuseNew; set => _refuseNew = value; }
+    private volatile bool _refuseNew;
 
     /// <summary>Open connections.</summary>
     public ICollection<ChtConnection> Connections => _connections.Keys;
@@ -317,7 +326,7 @@ public sealed class ChtServer : IDisposable
         var countedTotal = false;
         try
         {
-            if (!Guard.TryAdmit(remote, out countedIp, out countedTotal))
+            if (_refuseNew || !Guard.TryAdmit(remote, out countedIp, out countedTotal))
             {
                 Interlocked.Increment(ref Counters._refused);
                 socket.Close();
@@ -325,17 +334,13 @@ public sealed class ChtServer : IDisposable
             }
             socket.NoDelay = Options.NoDelay;
             socket.ReceiveBufferSize = Options.ReceiveBufferSize;
+            if (Options.Certificate != null)
+            {
+                _ = SetUpSecure(socket, remote, countedIp, countedTotal); // owns the socket and the counts from here
+                return;
+            }
             connection = NewConnection?.Invoke(socket, remote) ?? new ChtConnection(this, socket, remote);
-            connection.CountedIp = countedIp;
-            connection.CountedTotal = countedTotal;
-            if (PipelineFactory != null)
-                connection.Pipeline = PipelineFactory(connection);
-            _connections.TryAdd(connection, 0);
-            Interlocked.Increment(ref Counters._connections);
-            Interlocked.Increment(ref Counters._accepted);
-            OnConnect?.Invoke(connection);
-            connection.Pipeline?.Handshake?.Start(connection);
-            connection.SetupDone();
+            Admit(connection, countedIp, countedTotal);
         }
         catch (Exception e)
         {
@@ -348,6 +353,67 @@ public sealed class ChtServer : IDisposable
             }
             else
                 Guard.Release(countedIp, countedTotal);
+            try { socket.Close(); } catch (Exception) { }
+        }
+    }
+    // the part of setting up that is the same for plain and TLS connections. Throws are handled by the caller
+    private void Admit(ChtConnection connection, string? countedIp, bool countedTotal)
+    {
+        connection.CountedIp = countedIp;
+        connection.CountedTotal = countedTotal;
+        if (PipelineFactory != null)
+            connection.Pipeline = PipelineFactory(connection);
+        _connections.TryAdd(connection, 0);
+        Interlocked.Increment(ref Counters._connections);
+        Interlocked.Increment(ref Counters._accepted);
+        OnConnect?.Invoke(connection);
+        connection.Pipeline?.Handshake?.Start(connection);
+        connection.SetupDone();
+    }
+
+    // the TLS handshake holds no thread while it waits for the client. The connection is counted under its address
+    // from before the handshake, so one address can't keep more than MaxOpenPerIp handshakes waiting either
+    private async Task SetUpSecure(Socket socket, IPEndPoint remote, string? countedIp, bool countedTotal)
+    {
+        SslStream? tls = null;
+        ChtConnection? connection = null;
+        try
+        {
+            tls = new SslStream(new NetworkStream(socket, ownsSocket: false), leaveInnerStreamOpen: false);
+            using (var limit = new CancellationTokenSource(Options.TlsHandshakeTimeout))
+            {
+                await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = Options.Certificate,
+                    ClientCertificateRequired = false,
+                    EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                    CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
+                    AllowRenegotiation = false,
+                }, limit.Token).ConfigureAwait(false);
+            }
+            if (_stopped)
+            {
+                tls.Dispose();
+                socket.Close();
+                Guard.Release(countedIp, countedTotal);
+                return;
+            }
+            connection = new SecureConnection(this, socket, tls, remote);
+            Admit(connection, countedIp, countedTotal);
+        }
+        catch (Exception e)
+        {
+            // a port scanner, a plain client on the TLS port or a client that gave up: not an error of the server
+            if (e is not (SocketException or ObjectDisposedException or IOException or AuthenticationException or OperationCanceledException))
+                Options.Log.Error("ERROR ACCEPTING SECURE CONNECTION ON " + Options.Name, e);
+            if (connection != null)
+            {
+                connection.Disconnect(DisconnectReason.HandlerError, "server: the connection could not be set up");
+                connection.SetupDone();
+            }
+            else
+                Guard.Release(countedIp, countedTotal);
+            try { tls?.Dispose(); } catch (Exception) { }
             try { socket.Close(); } catch (Exception) { }
         }
     }

@@ -22,6 +22,10 @@ Brings CHT up to date with the CO2.1 server's network code as of v3.1.97.
   `DisconnectAfterSend` work as before.
   - API: the protected `BeginSendCore`/`EndSendCore` pair is now one `protected internal virtual ValueTask<int>
     SendCore(ReadOnlyMemory<byte>)`. Only code that overrode those two needs a change.
+- **Secure ports** (CO2.1 v3.1.53). Set `ChtServerOptions.Certificate` and a port speaks TLS 1.2/1.3; the same packets
+  go inside it, with no Conquer cipher. `ChtServerKey` makes and keeps the server's key and its pin for clients.
+  `ConquerPipelines.SecureLogin` and `SecureGame`, `ChtConnection.Secure`, and `ChtServer.RefuseNew` for retiring the
+  plain ports once clients have updated. See [docs/SECURE-PORTS.md](docs/SECURE-PORTS.md).
 
 ## 2.0.0-preview.1
 
