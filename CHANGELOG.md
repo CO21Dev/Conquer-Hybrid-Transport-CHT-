@@ -12,6 +12,10 @@ Brings CHT up to date with the CO2.1 server's network code as of v3.1.97.
   On one test machine: encrypting 91 to 121 MB/s, decrypting 86 to 135 MB/s.
 - **Reads make no garbage** (CO2.1 v3.1.29). Each connection reads with one `SocketAsyncEventArgs` it keeps for its
   whole life, in place of `BeginReceive`/`EndReceive`, which made new objects on every read.
+- **Accepting reuses one operation and never spins** (CO2.1 v3.1.29). The accept loop runs on one
+  `SocketAsyncEventArgs` per listening socket. A crowd already waiting is taken in a loop, first come first served.
+  An accept error other than a client giving up (out of sockets or memory) now waits a second before trying again,
+  where 2.0 could retry in a tight loop.
 
 ## 2.0.0-preview.1
 

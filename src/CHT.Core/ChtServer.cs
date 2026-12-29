@@ -78,7 +78,10 @@ public sealed class ChtServer : IDisposable
 
     #region Start and stop
     /// <summary>Opens the port and starts accepting. Calling it again after <see cref="Stop"/> opens it again.</summary>
-    public void Start()
+    public void Start() => Open(accept: true);
+
+    // accept false opens the port without accepting yet, so a test can line clients up in the backlog first
+    internal void Open(bool accept)
     {
         lock (_listenLock)
         {
@@ -89,8 +92,16 @@ public sealed class ChtServer : IDisposable
             _idleTimer ??= new Timer(_ => CheckIdle(), null, 5000, 5000);
             if (Options.ListenCheckSeconds > 0)
                 _listenTimer ??= new Timer(_ => CheckListening(), null, Options.ListenCheckSeconds * 1000, Options.ListenCheckSeconds * 1000);
-            BeginAccept();
+            if (accept)
+                BeginAccept();
         }
+    }
+
+    // for tests: starts accepting on a port opened with Open(accept: false)
+    internal void StartAcceptingNow()
+    {
+        lock (_listenLock)
+            BeginAccept();
     }
 
     /// <summary>Stops accepting new connections. Players already connected stay connected.</summary>
@@ -197,68 +208,93 @@ public sealed class ChtServer : IDisposable
 
     #region Accept
     // on a pool thread because the callers hold _listenLock, and with a crowd waiting the loop can take a while
-    private void BeginAccept() => ThreadPool.UnsafeQueueUserWorkItem(_ => AcceptLoop(), null);
+    private void BeginAccept() => ThreadPool.UnsafeQueueUserWorkItem(_ => StartAccepting(), null);
 
-    private void AcceptLoop()
+    // one accept operation (SocketAsyncEventArgs) is made per listening socket and reused for every client it accepts
+    // (CO2.1 v3.1.29). The listener is captured so a callback from an old socket never touches a new one
+    private void StartAccepting()
     {
-        // the listener is passed along so a callback from an old socket never touches a new one
         var listener = _socket;
         if (listener == null || _stopped) return;
+        var args = new SocketAsyncEventArgs(unsafeSuppressExecutionContextFlow: true);
+        args.Completed += (_, done) =>
+        {
+            if (TakeAccepted(listener, done))
+                AcceptLoop(listener, done);
+        };
+        AcceptLoop(listener, args);
+    }
+
+    // accepts until nobody is waiting; the Completed event above carries on when the next client arrives. A client that
+    // was already waiting is taken here in the loop, not in a call nested inside the last one: with hundreds of players
+    // reconnecting after a restart, nesting set the first one up last and could overflow the stack. CO2.1 measured
+    // 1,000 waiting connections at 679 ms and 3,003 nested calls before this, 32 ms and 6 after
+    private void AcceptLoop(Socket listener, SocketAsyncEventArgs args)
+    {
         try
         {
-            // same as BeginReceive in ChtConnection: accepts that finish right away are handled in the loop, not nested
-            while (true)
+            while (!listener.AcceptAsync(args))
             {
-                var result = listener.BeginAccept(Accept, listener);
-                if (!result.CompletedSynchronously || !FinishAccept(result))
+                if (!TakeAccepted(listener, args))
                     return;
             }
         }
         catch (ObjectDisposedException)
         {
+            // stopped or reopened while we were busy: nothing to do. closed by anything else: open it again
+            args.Dispose();
             if (CanAccept(listener)) ThreadPool.QueueUserWorkItem(_ => Reopen("the listening socket was closed"));
         }
         catch (Exception e)
         {
-            Options.Log.Error(Options.Name + ": could not wait for new connections (trying again in 1 s)", e);
-            var timer = new Timer(_ => { if (CanAccept(listener)) AcceptLoop(); }, null, 1000, Timeout.Infinite);
-            Interlocked.Exchange(ref _retryTimer, timer)?.Dispose();
+            args.Dispose();
+            AcceptFailed(listener, e);
         }
     }
 
     private bool CanAccept(Socket listener) => !_stopped && listener == _socket;
 
-    private void Accept(IAsyncResult result)
+    // finishes one accept. true when the next one should start with the same args; otherwise they are disposed
+    private bool TakeAccepted(Socket listener, SocketAsyncEventArgs args)
     {
-        if (!result.CompletedSynchronously && FinishAccept(result))
-            AcceptLoop();
-    }
-
-    // takes one new connection. true when the next accept should start
-    private bool FinishAccept(IAsyncResult result)
-    {
-        var listener = (Socket)result.AsyncState!;
-        Socket? socket = null;
-        try
-        {
-            socket = listener.EndAccept(result);
-        }
-        catch (ObjectDisposedException)
-        {
-            if (CanAccept(listener)) ThreadPool.QueueUserWorkItem(_ => Reopen("the listening socket was closed"));
-            return false;
-        }
-        catch (SocketException) { } // normal: the client gave up before we picked it up
-        catch (Exception e) { Options.Log.Error("ERROR FINISHING ACCEPT ON " + Options.Name, e); }
-
-        if (socket != null)
+        var socket = args.AcceptSocket;
+        var error = args.SocketError;
+        args.AcceptSocket = null; // or the next accept would try to reuse it
+        if (error == SocketError.Success && socket != null)
         {
             Interlocked.Exchange(ref _lastAcceptTicks, DateTime.UtcNow.Ticks);
             // set it up on another thread and go straight back for the next one (a key exchange takes a moment and a
             // crowd coming back after a restart shouldn't queue behind it)
             ThreadPool.UnsafeQueueUserWorkItem(SetUp, socket, false);
         }
-        return CanAccept(listener);
+        else if (socket != null)
+        {
+            try { socket.Close(); } catch (Exception) { }
+        }
+
+        if (!CanAccept(listener))
+        {
+            args.Dispose(); // Stop() or a reopen: a new listener has its own accept waiting
+            return false;
+        }
+        // a reset or abort is normal: the client gave up before we picked it up
+        if (error is SocketError.Success or SocketError.ConnectionReset or SocketError.ConnectionAborted)
+            return true;
+        args.Dispose();
+        if (error is SocketError.OperationAborted or SocketError.Interrupted or SocketError.NotSocket)
+            ThreadPool.QueueUserWorkItem(_ => Reopen("the listening socket was closed"));
+        else
+            // anything else (out of sockets or memory) would fail again at once: wait a second instead of spinning on it
+            AcceptFailed(listener, new SocketException((int)error));
+        return false;
+    }
+
+    private void AcceptFailed(Socket listener, Exception e)
+    {
+        if (!CanAccept(listener)) return;
+        Options.Log.Error(Options.Name + ": could not wait for new connections (trying again in 1 s)", e);
+        var timer = new Timer(_ => { if (CanAccept(listener)) StartAccepting(); }, null, 1000, Timeout.Infinite);
+        Interlocked.Exchange(ref _retryTimer, timer)?.Dispose(); // kept in a field: an unreferenced timer can be collected
     }
 
     private void SetUp(Socket socket)
