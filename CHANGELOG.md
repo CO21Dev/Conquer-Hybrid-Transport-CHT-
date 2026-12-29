@@ -1,0 +1,16 @@
+# Changelog
+
+Each entry says which CO2.1 server version the change comes from, so you can see the code here is the same code that
+runs with players.
+
+## 2.1.0 (in progress)
+
+Brings CHT up to date with the CO2.1 server's network code as of v3.1.97.
+
+- **Blowfish is faster** (CO2.1 v3.1.29). Whole 8 byte blocks are worked at once and the key tables are read without
+  bounds checks. Same bytes out as before, checked against the old loop with random keys, IVs and split points.
+  On one test machine: encrypting 91 to 121 MB/s, decrypting 86 to 135 MB/s.
+
+## 2.0.0-preview.1
+
+The CO2.1 socket layer as a standalone library. See the README.
