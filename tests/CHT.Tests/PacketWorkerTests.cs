@@ -97,7 +97,14 @@ public class PacketWorkerTests
         server.OnDisconnect = c => { reason = c.Reason; workers.Finish(c); };
         server.Start();
         using var s = TestKit.Connect(server);
-        for (var i = 0; i < 20; i++) s.Send(Numbered(i));
+        try
+        {
+            for (var i = 0; i < 20; i++) s.Send(Numbered(i));
+        }
+        catch (SocketException)
+        {
+            // the server can drop the client before it has sent all 20: that's the point of the test
+        }
         Assert.True(TestKit.WaitClosed(s));
         TestKit.WaitFor(() => reason != null);
         Assert.Equal(DisconnectReason.QueueOverflow, reason);
