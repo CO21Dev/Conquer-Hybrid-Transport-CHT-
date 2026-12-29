@@ -30,6 +30,10 @@ Brings CHT up to date with the CO2.1 server's network code as of v3.1.97.
   waits a long time; in the normal heap those pinned buffers fragment memory. Comet solves the same problem by
   allocating every buffer up front for a fixed connection count. CHT puts each buffer on .NET's pinned object heap
   instead, which needs no up-front memory and no connection cap.
+- **Split packets finish in place** (idea from Comet). The start of a packet still arriving stays at the front of the
+  receive buffer and the next read lands right after it, so there's no second buffer and no joining copy. A pipeline
+  whose `MaxPacketSize` is bigger than `ReceiveBufferSize` is now refused with a clear log line, since the biggest
+  packet has to fit in the buffer; that also guarantees the next read always has room.
 - **Docs that say why.** New [docs/DESIGN.md](docs/DESIGN.md) goes through each piece (ciphers, reads, framing,
   accepts, sends, closing, limits): what it does, why it's built that way and which CO2.1 version it comes from.
   The README, INTEGRATION and PROTOCOL pages cover the secure ports, and the sample server opens them with

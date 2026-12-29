@@ -31,10 +31,9 @@ internal sealed class SecureConnection : ChtConnection
         Exception? failure = null;
         try
         {
-            var buffer = ReceiveBuffer;
             while (Alive)
             {
-                var length = await _tls.ReadAsync(buffer.AsMemory()).ConfigureAwait(false);
+                var length = await _tls.ReadAsync(NextReadSpace).ConfigureAwait(false);
                 if (length <= 0 || !Received(length))
                     break;
             }

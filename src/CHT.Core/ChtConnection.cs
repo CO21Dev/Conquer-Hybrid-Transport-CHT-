@@ -28,6 +28,9 @@ public class ChtConnection
     // the batches waiting to go out, in order, and the one loop that writes them (CO2.1 v3.1.92)
     private readonly OutgoingQueue _outgoing;
     private int _pendingSend, _inFlight, _closing, _raised, _reasonSet, _alive = 1;
+    // the start of a packet still arriving, kept (decrypted) at the front of the receive buffer; the next read lands
+    // right after it. Only touched by the read path, one read at a time
+    private int _kept;
     private int _busy = 1; // 1 while OnConnect or a read is being handled. starts at 1 because the server sets us up first
     private Timer? _closeTimer;
     private long _lastReceived = Environment.TickCount64;
@@ -140,8 +143,8 @@ public class ChtConnection
     // starts the read loop. The socket one is below; a TLS connection reads through its SslStream instead
     private protected virtual void StartReading() => BeginReceive();
 
-    // the receive buffer, for a subclass that reads itself (only ever one read at a time)
-    private protected byte[] ReceiveBuffer => _buffer;
+    // where a subclass that reads itself puts the next read: after the part of a packet kept at the front
+    private protected Memory<byte> NextReadSpace => _buffer.AsMemory(_kept);
     internal byte[] ReceiveBufferForTests => _buffer;
 
     private void BeginReceive()
@@ -151,10 +154,14 @@ public class ChtConnection
             // ReceiveAsync returns false when the read finished at once (data was already waiting). That one is handled
             // here in the loop: doing it from the callback would nest one read inside the next, and a client that keeps
             // the socket full would run the thread out of stack. ReceiveCompleted only runs for reads that had to wait
-            while (!Socket!.ReceiveAsync(_receiveArgs!))
+            var args = _receiveArgs!;
+            // read in after whatever part of a packet is kept at the front
+            args.SetBuffer(_kept, _buffer.Length - _kept);
+            while (!Socket!.ReceiveAsync(args))
             {
                 if (!HandleReceive())
                     return;
+                args.SetBuffer(_kept, _buffer.Length - _kept);
             }
         }
         catch (SocketException) { Closed(DisconnectReason.Remote, null); }
@@ -200,22 +207,25 @@ public class ChtConnection
         return false;
     }
 
-    // hands a finished read of length bytes, in the receive buffer, to the pipeline or OnReceive. true while the
-    // connection is alive and the next read should start. Shared by the socket and the TLS read loops
+    // hands a finished read of length bytes (in the receive buffer, after the kept bytes) to the pipeline or OnReceive.
+    // true while the connection is alive and the next read should start. Shared by the socket and the TLS read loops
     private protected bool Received(int length)
     {
         var server = _server!;
         Interlocked.Exchange(ref _lastReceived, Environment.TickCount64);
         Interlocked.Add(ref server.Counters._bytesIn, length);
         if (Closing)
+        {
+            _kept = 0;
             return true; // on its way out: read and throw away until the client hangs up (see FinishClose)
+        }
         // the next read only starts after this one is handled, so working on _buffer in place is safe
         Interlocked.Exchange(ref _busy, 1);
         try
         {
             // look again now that we're marked busy: it could have closed (and told the host) just before that
             if (Alive)
-                server.HandleRead(this, _buffer, length);
+                _kept = server.HandleRead(this, _buffer, _kept, length);
         }
         finally
         {

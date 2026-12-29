@@ -368,7 +368,14 @@ public sealed class ChtServer : IDisposable
         connection.CountedIp = countedIp;
         connection.CountedTotal = countedTotal;
         if (PipelineFactory != null)
-            connection.Pipeline = PipelineFactory(connection);
+        {
+            var pipeline = PipelineFactory(connection);
+            // the start of an unfinished packet waits in the receive buffer, so the biggest packet has to fit in it
+            if (pipeline.MaxPacketSize > Options.ReceiveBufferSize)
+                throw new InvalidOperationException("The pipeline allows packets of " + pipeline.MaxPacketSize +
+                    " bytes but ReceiveBufferSize is " + Options.ReceiveBufferSize + ". Make ReceiveBufferSize at least as big.");
+            connection.Pipeline = pipeline;
+        }
         _connections.TryAdd(connection, 0);
         Interlocked.Increment(ref Counters._connections);
         Interlocked.Increment(ref Counters._accepted);
@@ -426,19 +433,18 @@ public sealed class ChtServer : IDisposable
     #endregion
 
     #region Reads and closes (called by ChtConnection)
-    internal void HandleRead(ChtConnection connection, byte[] buffer, int length)
+    // one read: kept bytes (already decrypted) at the front of buffer, then length new ones. Returns how many bytes of an
+    // unfinished packet are now kept at the front for the next read
+    internal int HandleRead(ChtConnection connection, byte[] buffer, int kept, int length)
     {
         var pipeline = connection.Pipeline;
         if (pipeline != null)
         {
             var handler = OnPacket;
-            if (handler == null) return;
-            pipeline.Process(connection, buffer, length, handler);
+            return handler == null ? 0 : pipeline.Process(connection, buffer, kept, length, handler);
         }
-        else
-        {
-            OnReceive?.Invoke(connection, buffer, length);
-        }
+        OnReceive?.Invoke(connection, buffer, length); // raw reads: nothing is ever kept
+        return 0;
     }
 
     internal void ConnectionClosed(ChtConnection connection)
