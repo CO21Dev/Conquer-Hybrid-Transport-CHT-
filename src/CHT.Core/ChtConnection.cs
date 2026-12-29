@@ -12,23 +12,12 @@ public class ChtConnection
     // one read operation for the life of the connection (CO2.1 v3.1.29). BeginReceive/EndReceive made new objects on
     // every read for the garbage collector to clean up; a SocketAsyncEventArgs is made once and reused
     private readonly SocketAsyncEventArgs? _receiveArgs;
-    private readonly AsyncCallback _sendCallback;
-    private readonly object _sendGate = new();
-    private readonly Queue<SendState> _sendQueue = new();
-    private bool _sending;
+    // the batches waiting to go out, in order, and the one loop that writes them (CO2.1 v3.1.92)
+    private readonly OutgoingQueue _outgoing;
     private int _pendingSend, _inFlight, _closing, _raised, _reasonSet, _alive = 1;
     private int _busy = 1; // 1 while OnConnect or a read is being handled. starts at 1 because the server sets us up first
     private Timer? _closeTimer;
     private long _lastReceived = Environment.TickCount64;
-
-    // what a send in progress needs when it finishes. follows a batch while it goes out in pieces.
-    private sealed class SendState
-    {
-        public required byte[] Data;
-        public int Length;
-        public int Sent;
-        public byte[]? Pooled;
-    }
 
     internal string? CountedIp;
     internal bool CountedTotal;
@@ -43,7 +32,7 @@ public class ChtConnection
         _receiveArgs = new SocketAsyncEventArgs(unsafeSuppressExecutionContextFlow: true); // nothing to carry between calls
         _receiveArgs.SetBuffer(_buffer, 0, _buffer.Length);
         _receiveArgs.Completed += (_, _) => ReceiveCompleted();
-        _sendCallback = EndSend;
+        _outgoing = new OutgoingQueue(this);
     }
 
     /// <summary>
@@ -54,7 +43,7 @@ public class ChtConnection
     {
         RemoteEndPoint = remoteEndPoint;
         _buffer = Array.Empty<byte>();
-        _sendCallback = EndSend;
+        _outgoing = new OutgoingQueue(this); // stays empty: a connection without a socket overrides SendRaw
     }
 
     /// <summary>The socket, or null for a connection made with the protected constructor.</summary>
@@ -229,8 +218,7 @@ public class ChtConnection
             if (pooled) ArrayPool<byte>.Shared.Return(buffer);
             return false;
         }
-        var state = new SendState { Data = buffer, Length = length, Pooled = pooled ? buffer : null };
-        Interlocked.Increment(ref _inFlight); // before BeginSend: it can finish before it returns
+        Interlocked.Increment(ref _inFlight); // before the write starts: it can finish before Add returns
         if (Closing)
         {
             // DisconnectAfterSend got in between. either it saw us in flight and left the closing to us, or we see it here
@@ -241,7 +229,7 @@ public class ChtConnection
         if (Interlocked.Add(ref _pendingSend, length) > server.Options.MaxPendingSendBytes)
         {
             Interlocked.Add(ref _pendingSend, -length);
-            if (state.Pooled != null) ArrayPool<byte>.Shared.Return(state.Pooled);
+            if (pooled) ArrayPool<byte>.Shared.Return(buffer);
             Interlocked.Decrement(ref _inFlight);
             Disconnect(DisconnectReason.SendOverflow,
                 "server: the client stopped reading (" + PendingSend / 1024 + " KB waiting to be sent to it)");
@@ -249,121 +237,50 @@ public class ChtConnection
         }
         Interlocked.Add(ref server.Counters._bytesOut, length);
         Interlocked.Add(ref server.Counters._packetsOut, packets);
-        lock (_sendGate)
-        {
-            if (_sending)
-            {
-                _sendQueue.Enqueue(state); // the batch in front starts it when it's out
-                return true;
-            }
-            _sending = true;
-        }
-        if (!StartRest(state))
-            Complete(state, false);
+        _outgoing.Add(buffer, length, pooled);
         return true;
     }
 
-    /// <summary>Starts a send. Virtual so tests can make the socket take only part of the bytes.</summary>
-    protected virtual IAsyncResult BeginSendCore(byte[] buffer, int offset, int count, AsyncCallback callback, object state) =>
-        Socket!.BeginSend(buffer, offset, count, SocketFlags.None, callback, state);
+    /// <summary>
+    /// Writes some or all of <paramref name="data"/> to the connection and returns how many bytes were taken. Only the
+    /// connection's send loop calls it, one call at a time, and sends whatever is left in the next call. Override it to
+    /// write somewhere else (CHT's TLS connections do), or in a test to make the socket take only part of the bytes,
+    /// which a real loopback socket hardly ever does.
+    /// </summary>
+    protected internal virtual ValueTask<int> SendCore(ReadOnlyMemory<byte> data) =>
+        Socket!.SendAsync(data, SocketFlags.None, CancellationToken.None);
 
-    /// <summary>Finishes a send and returns how many bytes the socket took.</summary>
-    protected virtual int EndSendCore(IAsyncResult result) => Socket!.EndSend(result);
+    // the socket took some bytes of a batch
+    internal void Sent(int bytes) => Interlocked.Add(ref _pendingSend, -bytes);
 
-    private void EndSend(IAsyncResult result)
+    // a write failed: Remote for a reset or closed socket, HandlerError for anything unexpected
+    internal void SendFailed(Exception? e)
     {
-        var state = (SendState)result.AsyncState!;
-        var more = false;
-        try
+        if (e == null || e is SocketException or ObjectDisposedException or IOException)
         {
-            // the socket can take less than we asked for. the rest has to go out too or the client's cipher falls out of step
-            var sent = EndSendCore(result);
-            if (sent < 0 || sent > state.Length - state.Sent)
-                throw new InvalidOperationException("the socket reported " + sent + " bytes sent with " + (state.Length - state.Sent) + " left");
-            state.Sent += sent;
-            Interlocked.Add(ref _pendingSend, -sent);
-            if (state.Sent < state.Length)
-            {
-                if (sent == 0) throw new SocketException((int)SocketError.ConnectionReset);
-                more = Alive;
-            }
+            Closed(DisconnectReason.Remote, null);
+            return;
         }
-        catch (SocketException) { Closed(DisconnectReason.Remote, null); }
-        catch (ObjectDisposedException) { Closed(DisconnectReason.Remote, null); }
-        catch (Exception e)
-        {
-            _server?.Options.Log.Error("ERROR IN SEND TO " + this, e);
-            Closed(DisconnectReason.HandlerError, "server: send failed");
-        }
-        // carrying on inline from a synchronous completion would nest calls, so go through the pool
-        if (more)
-        {
-            if (result.CompletedSynchronously)
-            {
-                ThreadPool.UnsafeQueueUserWorkItem(s => { if (!StartRest(s)) Complete(s, false); }, state, false);
-                return;
-            }
-            if (StartRest(state))
-                return; // the next EndSend owns the state now
-        }
-        Complete(state, result.CompletedSynchronously);
+        _server?.Options.Log.Error("ERROR IN SEND TO " + this, e);
+        Closed(DisconnectReason.HandlerError, "server: send failed");
     }
 
-    private bool StartRest(SendState state)
+    // a batch is over, sent or not: give back what it held, and when nothing is left in flight say so
+    internal void BatchDone(byte[] data, int length, int sent, bool pooled)
     {
-        try
+        var left = length - sent;
+        if (left > 0) Interlocked.Add(ref _pendingSend, -left); // what wasn't sent stops counting as waiting
+        if (pooled) ArrayPool<byte>.Shared.Return(data);
+        if (Interlocked.Decrement(ref _inFlight) != 0)
+            return;
+        var drained = SendDrained;
+        if (drained != null)
         {
-            BeginSendCore(state.Data, state.Sent, state.Length - state.Sent, _sendCallback, state);
-            return true;
+            try { drained(); }
+            catch (Exception e) { _server?.Options.Log.Error("ERROR AFTER SEND TO " + this, e); }
         }
-        catch (SocketException) { Closed(DisconnectReason.Remote, null); }
-        catch (ObjectDisposedException) { Closed(DisconnectReason.Remote, null); }
-        catch (Exception e)
-        {
-            _server?.Options.Log.Error("ERROR IN SEND TO " + this, e);
-            Closed(DisconnectReason.HandlerError, "server: send failed");
-        }
-        return false;
-    }
-
-    // a batch is over, sent or not. give back what it held, tell whoever is waiting, then start the next one
-    private void Complete(SendState state, bool nested)
-    {
-        while (true)
-        {
-            var left = state.Length - state.Sent;
-            if (left > 0) Interlocked.Add(ref _pendingSend, -left);
-            if (state.Pooled != null) ArrayPool<byte>.Shared.Return(state.Pooled);
-            if (Interlocked.Decrement(ref _inFlight) == 0)
-            {
-                var drained = SendDrained;
-                if (drained != null)
-                {
-                    try { drained(); }
-                    catch (Exception e) { _server?.Options.Log.Error("ERROR AFTER SEND TO " + this, e); }
-                }
-                if (Closing)
-                    FinishClose();
-            }
-            SendState next;
-            lock (_sendGate)
-            {
-                if (_sendQueue.Count == 0)
-                {
-                    _sending = false;
-                    return;
-                }
-                next = _sendQueue.Dequeue();
-            }
-            if (nested)
-            {
-                ThreadPool.UnsafeQueueUserWorkItem(s => { if (!StartRest(s)) Complete(s, false); }, next, false);
-                return;
-            }
-            if (StartRest(next))
-                return;
-            state = next; // couldn't start it, so it's over too
-        }
+        if (Closing)
+            FinishClose();
     }
     #endregion
 

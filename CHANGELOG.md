@@ -16,6 +16,12 @@ Brings CHT up to date with the CO2.1 server's network code as of v3.1.97.
   `SocketAsyncEventArgs` per listening socket. A crowd already waiting is taken in a loop, first come first served.
   An accept error other than a client giving up (out of sockets or memory) now waits a second before trying again,
   where 2.0 could retry in a tight loop.
+- **One write loop per connection** (CO2.1 v3.1.92). Sends go through `OutgoingQueue`: the batches in order and a
+  single `async` loop that writes them with `Socket.SendAsync`. It replaced a chain of `BeginSend`/`EndSend` callbacks
+  with an object per batch. Order, partial writes, the 1 MB limit for a client that stops reading, `SendDrained` and
+  `DisconnectAfterSend` work as before.
+  - API: the protected `BeginSendCore`/`EndSendCore` pair is now one `protected internal virtual ValueTask<int>
+    SendCore(ReadOnlyMemory<byte>)`. Only code that overrode those two needs a change.
 
 ## 2.0.0-preview.1
 

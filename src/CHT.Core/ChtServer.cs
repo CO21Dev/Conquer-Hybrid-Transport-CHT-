@@ -252,6 +252,9 @@ public sealed class ChtServer : IDisposable
         }
     }
 
+    // for tests: makes the connection object, so a test can make its socket take only part of each send
+    internal Func<Socket, IPEndPoint, ChtConnection>? NewConnection { get; set; }
+
     private bool CanAccept(Socket listener) => !_stopped && listener == _socket;
 
     // finishes one accept. true when the next one should start with the same args; otherwise they are disposed
@@ -322,7 +325,9 @@ public sealed class ChtServer : IDisposable
             }
             socket.NoDelay = Options.NoDelay;
             socket.ReceiveBufferSize = Options.ReceiveBufferSize;
-            connection = new ChtConnection(this, socket, remote) { CountedIp = countedIp, CountedTotal = countedTotal };
+            connection = NewConnection?.Invoke(socket, remote) ?? new ChtConnection(this, socket, remote);
+            connection.CountedIp = countedIp;
+            connection.CountedTotal = countedTotal;
             if (PipelineFactory != null)
                 connection.Pipeline = PipelineFactory(connection);
             _connections.TryAdd(connection, 0);
