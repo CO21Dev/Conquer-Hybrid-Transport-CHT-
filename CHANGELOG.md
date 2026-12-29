@@ -5,7 +5,8 @@ runs with players.
 
 ## 2.1.0 (in progress)
 
-Brings CHT up to date with the CO2.1 server's network code as of v3.1.97.
+Brings CHT up to date with the CO2.1 server's network code as of v3.1.97, and borrows four ideas from Spirited's
+[Comet](https://gitlab.com/spirited/comet/-/tree/5065) (marked "idea from Comet" below).
 
 - **Blowfish is faster** (CO2.1 v3.1.29). Whole 8 byte blocks are worked at once and the key tables are read without
   bounds checks. Same bytes out as before, checked against the old loop with random keys, IVs and split points.
@@ -46,7 +47,7 @@ Brings CHT up to date with the CO2.1 server's network code as of v3.1.97.
   accepts, sends, closing, limits): what it does, why it's built that way and which CO2.1 version it comes from.
   The README, INTEGRATION and PROTOCOL pages cover the secure ports, and the sample server opens them with
   `--secure`. Version is now 2.1.0-preview.1.
-- Tests: 28 to 40, passing on .NET 8 and .NET 10.
+- Tests: 28 to 52, passing on .NET 8 and .NET 10.
 
 ## 2.0.0-preview.1
 

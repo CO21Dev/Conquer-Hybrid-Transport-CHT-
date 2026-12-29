@@ -13,6 +13,7 @@ runs with players.
 | `AuthCipher` | XOR with two fixed 256 byte tables and a counter | The login port of every Conquer client speaks it. |
 | `BlowfishCfb64` | Blowfish in 64 bit CFB mode | The game port of the 5017+ clients speaks it, byte for byte like OpenSSL's `BF_cfb64_encrypt`. |
 | `DhKeyExchange` | Diffie-Hellman over a fixed 512 bit prime | The game client's key exchange. The prime and the packet layout are in the client. |
+| `Rc5` / `ConquerPassword` | RC5-32/12/16 with a fixed key | The 5065-era client encrypts the password field of its login packet with it. |
 
 None of these is a choice a server gets to make: change any of them and the client can't talk to you. They keep the
 two ends in step; they are **not** what protects your players. The keys are the same in every client and nothing
@@ -48,7 +49,12 @@ Each connection reads with one `SocketAsyncEventArgs` it keeps for its whole lif
   every read finish at once. Handled from the callback, each read nests inside the last until the thread runs out of
   stack and the whole server dies. In a loop, the stack stays flat however fast the client sends.
 - **The read buffer is used in place.** The next read starts only after this one is handled, so the pipeline decrypts
-  the connection's own buffer and copies out whole packets. No array per read.
+  the connection's own buffer and hands out whole packets straight from it. No array per read.
+- **The read buffer lives on the pinned object heap.** A socket read pins its buffer for as long as it waits, and an
+  idle player's read can wait minutes. Pinned arrays in the normal heap are islands the garbage collector has to work
+  around; with hundreds of players that fragments memory. Comet avoids this by allocating every buffer up front for a
+  fixed number of connections. CHT allocates each buffer on .NET's pinned object heap instead: the same effect, with
+  no memory reserved up front and no connection cap.
 
 ## Decrypt first, then cut into packets
 
@@ -59,8 +65,11 @@ The Conquer ciphers cover the length header too, so the length can't be read unt
    starting key, and switches keys. The client doesn't wait for an answer, so whatever follows in the same read is
    already under the new key (CO2.1 v2.48).
 2. The rest of the read is decrypted in place.
-3. The framer reads lengths and cuts out whole packets. A half packet is kept, in an array made once per connection,
-   and joined with the next read. Before this, many sources dropped the player when TCP split a packet.
+3. The framer reads lengths and cuts out whole packets. The start of a packet that's still arriving stays at the
+   front of the receive buffer, and the next read lands right after it, so the packet is finished in place with no
+   second buffer and no joining copy (an idea from Spirited's Comet). Before CO2.1 kept half packets at all, many
+   sources dropped the player when TCP split one. The biggest packet must fit in the receive buffer, so CHT refuses a
+   pipeline whose `MaxPacketSize` is bigger than `ReceiveBufferSize`; in return the next read always has room.
 4. Each whole packet goes to `OnPacket`. If that packet kicked the player, the rest of the read is ignored.
 
 A length that's too small, too big or never arrives closes the connection as a protocol violation. A stream cipher
@@ -116,8 +125,30 @@ that never finish logging in, and an optional silence timeout. Your own PC and t
 can test with several clients. These come from CO2.1's security audits (Rev 44, Rev 97): before them, one address
 could slowly open connections until the server ran out of sockets.
 
+## Threads: network threads, or packet workers
+
+`OnPacket` runs on a network thread: packets of one client one at a time and in order, different clients at the same
+moment. That's the fastest path, and fine when your handlers are thread safe.
+
+Most game handlers aren't. `PacketWorkers` (an idea from Comet's packet processor) runs them on a few worker threads
+instead. Each client is given to the worker with the fewest clients when it sends its first packet and stays there,
+so its packets keep their order and never run two at once, while different workers run side by side. On top of
+Comet's version it adds what CO2.1 learned on a live server:
+
+- **A cap per client.** A client with more than 1,000 packets waiting is dropped. An unbounded queue lets one bot fill
+  the server's memory and push everyone else's packets back (CO2.1's stability audit).
+- **A logout that never overlaps a packet.** `Finish` drops what the client still had waiting and runs your logout on
+  the client's own worker after the packet it may be running now (CO2.1 v2.12).
+- **No garbage per packet.** Copies go into pooled arrays; the queue holds structs.
+- **Slow packets are logged**, since every client on that worker waits for them (CO2.1 Rev 95).
+
 ## What CHT leaves to you
 
-Everything above the packet: what a packet means, accounts, characters, the game loop, which thread runs a handler.
-`OnPacket` runs on a network thread; queue the packet for your game loop if your handlers aren't thread safe (most
-aren't). [INTEGRATION.md](INTEGRATION.md) shows how.
+Everything above the packet: what a packet means, accounts, characters, the game loop. [INTEGRATION.md](INTEGRATION.md)
+shows how to wire it up.
+
+## Credits
+
+Four of the ideas above come from Spirited's [Comet](https://gitlab.com/spirited/comet/-/tree/5065) server: receive
+buffers kept out of the garbage collector's way, split packets finished in the receive buffer, the RC5 password
+cipher, and worker threads that keep each client's packet order. CHT's versions are written to fit its own design.

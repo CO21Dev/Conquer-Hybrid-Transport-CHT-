@@ -9,7 +9,8 @@ characters, game logic) is your server's job.
 2. If there's a handshake that isn't done (the game key exchange), it gets the bytes first. It only decrypts the bytes
    that belong to it, then switches the key. Whatever is left in that read is already under the new key.
 3. The rest is decrypted in place.
-4. The framer reads the length and cuts out whole packets. A half packet is kept for the next read.
+4. The framer reads the length and cuts out whole packets. The start of a packet still arriving stays at the front of
+   the receive buffer and the next read lands after it.
 5. Each packet goes to `OnPacket`.
 
 Sending is the other way around: `Send` encrypts and queues under the connection's lock, and the queue goes out in
@@ -24,6 +25,7 @@ order, finishing partial sends.
 | `DhKeyExchange` + `GameHandshake` | the game port key exchange (server talks first) |
 | `ConquerFramer.Login` | ushort length at the start, length counts the whole packet |
 | `ConquerFramer.Game` | same, plus the 8 byte seal the length doesn't count |
+| `ConquerPassword` (`Rc5`) | the password field of the 1086 login packet |
 | `ChtServerOptions.Certificate` + `ChtServerKey` | a TLS port with a pinned server key ([SECURE-PORTS.md](SECURE-PORTS.md)) |
 | `ConquerPipelines.SecureLogin` / `SecureGame` | the login and game framing inside TLS, with no Conquer cipher |
 
