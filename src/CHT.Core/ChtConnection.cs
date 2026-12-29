@@ -9,7 +9,10 @@ public class ChtConnection
 {
     private readonly ChtServer? _server;
     private readonly byte[] _buffer;
-    private readonly AsyncCallback _receiveCallback, _sendCallback;
+    // one read operation for the life of the connection (CO2.1 v3.1.29). BeginReceive/EndReceive made new objects on
+    // every read for the garbage collector to clean up; a SocketAsyncEventArgs is made once and reused
+    private readonly SocketAsyncEventArgs? _receiveArgs;
+    private readonly AsyncCallback _sendCallback;
     private readonly object _sendGate = new();
     private readonly Queue<SendState> _sendQueue = new();
     private bool _sending;
@@ -37,7 +40,9 @@ public class ChtConnection
         Socket = socket;
         RemoteEndPoint = remoteEndPoint;
         _buffer = new byte[server.Options.ReceiveBufferSize];
-        _receiveCallback = Receive;
+        _receiveArgs = new SocketAsyncEventArgs(unsafeSuppressExecutionContextFlow: true); // nothing to carry between calls
+        _receiveArgs.SetBuffer(_buffer, 0, _buffer.Length);
+        _receiveArgs.Completed += (_, _) => ReceiveCompleted();
         _sendCallback = EndSend;
     }
 
@@ -49,7 +54,6 @@ public class ChtConnection
     {
         RemoteEndPoint = remoteEndPoint;
         _buffer = Array.Empty<byte>();
-        _receiveCallback = Receive;
         _sendCallback = EndSend;
     }
 
@@ -116,12 +120,12 @@ public class ChtConnection
     {
         try
         {
-            // a read that finishes right away (data was already waiting) is handled here in the loop. doing it in the
-            // callback nests one read inside the next, and a client that floods us runs the thread out of stack
-            while (true)
+            // ReceiveAsync returns false when the read finished at once (data was already waiting). That one is handled
+            // here in the loop: doing it from the callback would nest one read inside the next, and a client that keeps
+            // the socket full would run the thread out of stack. ReceiveCompleted only runs for reads that had to wait
+            while (!Socket!.ReceiveAsync(_receiveArgs!))
             {
-                var result = Socket!.BeginReceive(_buffer, 0, _buffer.Length, SocketFlags.None, _receiveCallback, null);
-                if (!result.CompletedSynchronously || !HandleReceive(result))
+                if (!HandleReceive())
                     return;
             }
         }
@@ -135,24 +139,23 @@ public class ChtConnection
         }
     }
 
-    private void Receive(IAsyncResult result)
+    private void ReceiveCompleted()
     {
-        if (result.CompletedSynchronously)
-            return; // the loop in BeginReceive has this one
-        if (HandleReceive(result))
+        if (HandleReceive())
             BeginReceive();
     }
 
-    // finishes one read and hands the bytes on. true when the next read should start
-    private bool HandleReceive(IAsyncResult result)
+    // hands the bytes of a finished read on. true when the next read should start
+    private bool HandleReceive()
     {
         var server = _server;
-        if (Socket == null || server == null) return false;
+        var args = _receiveArgs;
+        if (server == null || args == null) return false;
         try
         {
-            var length = Socket.EndReceive(result, out var error);
             if (!Alive) return false;
-            if (error != SocketError.Success || length <= 0)
+            var length = args.BytesTransferred;
+            if (args.SocketError != SocketError.Success || length <= 0)
             {
                 // a failed read closes at once instead of hanging until some ping timeout
                 Closed(DisconnectReason.Remote, null);
@@ -176,8 +179,6 @@ public class ChtConnection
             }
             return Alive;
         }
-        catch (SocketException) { Closed(DisconnectReason.Remote, null); }
-        catch (ObjectDisposedException) { Closed(DisconnectReason.Remote, null); }
         catch (Exception e)
         {
             // anything escaping a socket callback would kill the process
@@ -451,8 +452,12 @@ public class ChtConnection
     {
         if (Volatile.Read(ref _busy) != 0)
             return; // whoever is busy with it raises it when they're done
-        if (Interlocked.Exchange(ref _raised, 1) == 0)
-            _server?.ConnectionClosed(this);
+        if (Interlocked.Exchange(ref _raised, 1) != 0)
+            return;
+        // a read still waiting on the socket finishes (and fails) first: SocketAsyncEventArgs puts off its own
+        // clean-up until then
+        _receiveArgs?.Dispose();
+        _server?.ConnectionClosed(this);
     }
 
     #endregion
