@@ -33,6 +33,9 @@ What *is* up to us is how fast and safe the old ciphers run:
 - **No native OpenSSL.** Older Conquer sources call a 32 bit `libeay32.dll` from 2008 through a wrapper, which a
   64 bit server can't load and which made new arrays for every call. CHT's Blowfish and key exchange are plain C#,
   work in place and make no arrays. The key exchange gives the client exactly what OpenSSL 0.9.8 gave it.
+- **The server's half of the key exchange comes from a table.** It's always 5 to some big power, so the powers it's
+  built from are worked out once at start-up. That makes it about 6 times faster (1.4 ms to 0.23 ms), and it runs for
+  everyone who connects, before they've sent a byte: a crowd of 1,000 has its keys in about 0.15 s where it took 0.6 s.
 - **Client key checks.** A client public key that isn't hex or is outside 2..P-2 is refused (OpenSSL refused those
   too), and every length in the client's key packet is checked before it's used.
 
@@ -85,8 +88,8 @@ can't skip bytes, so there's no "drop the bad packet and carry on".
   and a backlog of 1,000 lets a crowd reconnect after a restart.
 - **Errors are sorted.** A client that gave up before we picked it up is normal. A closed listener is reopened.
   Anything else (no sockets or memory left) waits a second before the next try instead of failing again at once.
-- **The listen check** (CO2.1 Rev 88). Every 30 seconds the server connects to its own port from 127.0.0.1 and checks
-  the accept loop picks it up. If it doesn't, the reason is logged and the port is reopened. Without it, a listener
+- **The listen check** (CO2.1 Rev 88). Every 30 seconds the server connects to its own port from this PC (127.0.0.1, or
+  the port's own address when it's opened on just one) and checks the accept loop picks it up. If it doesn't, the reason is logged and the port is reopened. Without it, a listener
   that stopped accepting stayed that way silently: players online were fine, nobody new could log in.
 
 ## Sending: one queue, one loop, in cipher order
@@ -111,8 +114,12 @@ can't skip bytes, so there's no "drop the bad packet and carry on".
   and a kick often do).
 - **Never while a packet of that client is still being handled.** The connection marks itself busy while a read is
   handled; the event waits for it. Otherwise the host could save and remove a player while one of its packets runs.
-- **Always on a thread pool thread**, never inside your `Send` or `Disconnect`. A failed send can happen inside `Send`
+- **On threads of its own**, never inside your `Send` or `Disconnect`. A failed send can happen inside `Send`
   with `SendLock` and your own locks held; calling your handler there could hang both threads.
+- **Not on the thread pool either** (`DisconnectThreads`). Reads and new connections run on the pool, and most servers
+  save the player in this handler, which means waiting for the database. When a crowd drops at once, those saves used to
+  take every pool thread and the players still online froze until they were done: with 300 players dropping and 50 ms
+  per save, over 2 seconds. Now up to 8 saves run side by side on their own threads and nobody else notices.
 - **`DisconnectAfterSend` half-closes** and waits up to 2 seconds for the client to hang up. Closing a socket with
   unread data in it sends a reset, and Windows can throw away the last packet before the client reads it: that's how
   kick messages went missing. Whatever the client sends after the kick is thrown away.
@@ -139,8 +146,25 @@ Comet's version it adds what CO2.1 learned on a live server:
   the server's memory and push everyone else's packets back (CO2.1's stability audit).
 - **A logout that never overlaps a packet.** `Finish` drops what the client still had waiting and runs your logout on
   the client's own worker after the packet it may be running now (CO2.1 v2.12).
+- **A kick counts right away.** Packets a client still had waiting when you kicked it aren't handled anymore.
 - **No garbage per packet.** Copies go into pooled arrays; the queue holds structs.
 - **Slow packets are logged**, since every client on that worker waits for them (CO2.1 Rev 95).
+
+## Things that sound faster but aren't
+
+Tried and measured on a 4 core machine with 48 byte packets, so nobody has to wonder about them again. The short
+version: sending one small packet takes around 3.5 microseconds, and about two thirds of that is the operating system.
+
+| Idea | What happened |
+| --- | --- |
+| Blowfish with the loop written out by hand, or with SIMD | No gain encrypting. Each block needs the one before it, so there's nothing to do side by side. |
+| Decrypting 4 blocks at once | 2.3 times faster, but it saves 0.12 microseconds per packet. Not worth the extra code. |
+| `Channel<T>` for the packet workers | The same speed when busy. |
+| The new `System.Threading.Lock` | The same as `lock` on an object here. |
+| Moving every send to another thread and joining packets there | Twice as fast for a server that sends 10 small packets per player per tick, but about 45% more work for single packets. Sending one batch per tick yourself beats both. |
+
+What does help is one `Send` per player per tick: 10 packets in one batch cost less than a third of what they cost one
+by one.
 
 ## What CHT leaves to you
 

@@ -43,11 +43,26 @@ Brings CHT up to date with the CO2.1 server's network code as of v3.1.97, and bo
   cap per client (1,000 waiting, then it is dropped with `DisconnectReason.QueueOverflow`), `Finish` to run a logout on
   the client's own worker after the packet it's running and drop the rest, no garbage per packet, slow packet logging,
   and `Stop` to finish what's queued on shutdown.
+- **Faults found going through the whole code again**, each with a test that failed before:
+  - A crowd dropping at once no longer freezes everyone else. `OnDisconnect` runs on up to 8 threads of its own instead
+    of the thread pool, which reads and new connections need. 300 players dropping with 50 ms per save: the worst
+    answer for the others went from 2.2 s to 3 ms.
+  - With `PacketWorkers`, packets a client already had waiting no longer run after you kicked it.
+  - `PacketWorkers.Finish` during `Stop` no longer runs the logout while one of that player's packets is being handled.
+  - The listen check works on a port opened on one address. Before, it failed every time and reopened the port every 30 s.
+  - A connection whose pipeline can't be made no longer counts the open connections down to -1, and the host doesn't get
+    an `OnDisconnect` for a client it never got an `OnConnect` for.
+  - A client still being set up when `Shutdown` runs is closed instead of slipping in after it.
+  - A full server logs at most 20 refusals a minute, then one line with how many more there were. The `Limited` event
+    still tells you about each one.
+- **Connecting costs less.** The server's half of the key exchange comes from a table made at start-up (1.4 ms to
+  0.23 ms per client), and a TLS port makes its certificate context once instead of for every client (about 20% less
+  work per handshake).
 - **Docs that say why.** New [docs/DESIGN.md](docs/DESIGN.md) goes through each piece (ciphers, reads, framing,
   accepts, sends, closing, limits): what it does, why it's built that way and which CO2.1 version it comes from.
   The README, INTEGRATION and PROTOCOL pages cover the secure ports, and the sample server opens them with
   `--secure`. Version is now 2.1.0-preview.1.
-- Tests: 28 to 52, passing on .NET 8 and .NET 10.
+- Tests: 28 to 60, passing on .NET 8 and .NET 10.
 
 ## 2.0.0-preview.1
 

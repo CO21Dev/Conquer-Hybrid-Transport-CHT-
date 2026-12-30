@@ -110,9 +110,9 @@ game.OnPacket = (c, packet) =>
 };
 ```
 
-`OnDisconnect` runs once per connection, after any packet from that client that was being handled has finished. It always
-runs on a thread pool thread, never inside your `Send` or `Disconnect` call, so it can take your world lock without hanging
-the game loop. That also means the logout happens a moment after `Disconnect()` returns, not during it.
+`OnDisconnect` runs once per connection, after any packet from that client that was being handled has finished. It runs
+on one of up to 8 threads CHT keeps for it, never inside your `Send` or `Disconnect` call, so it can take your world lock
+without hanging the game loop, and it can wait for the database without slowing down the players who are still on. That also means the logout happens a moment after `Disconnect()` returns, not during it.
 
 ## 6. Sending
 
