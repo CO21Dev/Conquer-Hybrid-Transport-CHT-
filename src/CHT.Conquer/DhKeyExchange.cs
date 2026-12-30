@@ -23,6 +23,8 @@ public sealed class DhKeyExchange
     private static readonly int PrimeBits = BitLength(Prime);
     private static readonly int PrimeBytes = (PrimeBits + 7) / 8;
 
+    private static readonly BigInteger[] Powers = MakePowers();
+
     private BigInteger _privateKey, _publicKey;
     private readonly byte[] _clientIv = new byte[8], _serverIv = new byte[8];
 
@@ -77,8 +79,45 @@ public sealed class DhKeyExchange
         bytes[0] &= (byte)(0xFF >> extra);
         bytes[0] |= (byte)(0x80 >> extra);
         _privateKey = new BigInteger(bytes, isUnsigned: true, isBigEndian: true);
-        _publicKey = BigInteger.ModPow(Generator, _privateKey, Prime);
+        _publicKey = PowerOfGenerator(bytes);
     }
+
+    // The server's half of every exchange is 5 to some big power, mod the same prime. Since the 5 never changes, the
+    // powers it's built from can be worked out once at start-up: for each hex digit of the exponent, 5^(digit * 16^place).
+    // A key is then one multiplication per digit (128) where ModPow squares its way through all 511 bits.
+    // It matters because this runs for everyone who connects, before they've sent a single byte
+    private static BigInteger PowerOfGenerator(ReadOnlySpan<byte> exponent)
+    {
+        var result = BigInteger.One;
+        for (var place = 0; place < exponent.Length * 2; place++)
+        {
+            var b = exponent[exponent.Length - 1 - place / 2]; // big endian: the lowest digits are at the end
+            var digit = place % 2 == 0 ? b & 15 : b >> 4;
+            if (digit != 0)
+                result = result * Powers[place * 16 + digit] % Prime;
+        }
+        return result;
+    }
+
+    private static BigInteger[] MakePowers()
+    {
+        var powers = new BigInteger[PrimeBytes * 2 * 16];
+        var step = Generator; // 5^(16^place)
+        for (var place = 0; place < PrimeBytes * 2; place++)
+        {
+            var power = BigInteger.One;
+            for (var digit = 0; digit < 16; digit++)
+            {
+                powers[place * 16 + digit] = power;
+                power = power * step % Prime;
+            }
+            step = power; // 16 times multiplied: the next place
+        }
+        return powers;
+    }
+
+    // for tests: the same public key worked out the plain way
+    internal (BigInteger Fast, BigInteger Plain) PublicKeyBothWays() => (_publicKey, BigInteger.ModPow(Generator, _privateKey, Prime));
 
     // DH_compute_key into a DH_size buffer. a client key that isn't hex, or is outside 2..P-2, is refused (OpenSSL did too)
     private byte[] ComputeKey(string clientPublicKey)
