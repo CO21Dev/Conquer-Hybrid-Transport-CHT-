@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 
 namespace CHT;
 
@@ -28,6 +29,8 @@ public sealed class ChtServer : IDisposable
     private Timer? _idleTimer, _listenTimer, _retryTimer;
     private int _checkingIdle, _checkingListen, _listenFailures;
     private int _disconnecting; // OnDisconnect calls that are queued or running
+    private readonly DisconnectThreads _disconnects;
+    private readonly SslServerAuthenticationOptions? _tlsOptions; // set on a TLS port
     private long _lastAcceptTicks = DateTime.UtcNow.Ticks;
 
     /// <summary>Creates a server. Nothing listens until <see cref="Start"/>.</summary>
@@ -37,6 +40,9 @@ public sealed class ChtServer : IDisposable
         options.Validate();
         Options = options;
         Guard = new ConnectionGuard(options);
+        _disconnects = new DisconnectThreads(options.Name, RaiseDisconnect);
+        if (options.Certificate != null)
+            _tlsOptions = MakeTlsOptions(options.Certificate);
     }
 
     /// <summary>The settings this server was made with.</summary>
@@ -86,8 +92,9 @@ public sealed class ChtServer : IDisposable
     public Action<ChtConnection, byte[], int>? OnReceive { get; set; }
 
     /// <summary>
-    /// Called once per connection when it closes, after any packet of it that was being handled has finished. Always runs on
-    /// a thread pool thread, never inside your Send or Disconnect call. <see cref="ChtConnection.Reason"/> says why.
+    /// Called once for each connection that got to <see cref="OnConnect"/>, when it closes and after any packet of it that
+    /// was being handled has finished. Runs on one of up to 8 threads kept for this, never inside your Send or Disconnect
+    /// call, so waiting on the database here doesn't slow down anyone else. <see cref="ChtConnection.Reason"/> says why.
     /// </summary>
     public Action<ChtConnection>? OnDisconnect { get; set; }
 
@@ -377,12 +384,33 @@ public sealed class ChtServer : IDisposable
             connection.Pipeline = pipeline;
         }
         _connections.TryAdd(connection, 0);
+        connection.Listed = true;
         Interlocked.Increment(ref Counters._connections);
         Interlocked.Increment(ref Counters._accepted);
+        if (_stopped)
+        {
+            // Stop or Shutdown was called while we were busy with the key exchange. Shutdown closes everyone on the list, so
+            // either it sees this one there or we see here that it's stopping: nobody slips in after it
+            connection.Disconnect(DisconnectReason.Shutdown, "server: shutting down");
+            connection.SetupDone();
+            return;
+        }
+        connection.Announced = true;
         OnConnect?.Invoke(connection);
         connection.Pipeline?.Handshake?.Start(connection);
         connection.SetupDone();
     }
+
+    // made once and used for every handshake. Given just the certificate, .NET works out its chain again for each client;
+    // a certificate context holds that work ready (about a third of a millisecond saved per login)
+    private static SslServerAuthenticationOptions MakeTlsOptions(X509Certificate2 certificate) => new()
+    {
+        ServerCertificateContext = SslStreamCertificateContext.Create(certificate, additionalCertificates: null),
+        ClientCertificateRequired = false,
+        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+        CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+        AllowRenegotiation = false,
+    };
 
     // the TLS handshake holds no thread while it waits for the client. The connection is counted under its address
     // from before the handshake, so one address can't keep more than MaxOpenPerIp handshakes waiting either
@@ -395,14 +423,7 @@ public sealed class ChtServer : IDisposable
             tls = new SslStream(new NetworkStream(socket, ownsSocket: false), leaveInnerStreamOpen: false);
             using (var limit = new CancellationTokenSource(Options.TlsHandshakeTimeout))
             {
-                await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
-                {
-                    ServerCertificate = Options.Certificate,
-                    ClientCertificateRequired = false,
-                    EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                    CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
-                    AllowRenegotiation = false,
-                }, limit.Token).ConfigureAwait(false);
+                await tls.AuthenticateAsServerAsync(_tlsOptions!, limit.Token).ConfigureAwait(false);
             }
             if (_stopped)
             {
@@ -454,11 +475,17 @@ public sealed class ChtServer : IDisposable
         if (Interlocked.Exchange(ref connection.Released, 1) == 0)
         {
             Guard.Release(connection.CountedIp, connection.CountedTotal);
-            Interlocked.Decrement(ref Counters._connections);
+            if (connection.Listed) // not when its pipeline couldn't even be made: it was never counted
+                Interlocked.Decrement(ref Counters._connections);
+        }
+        if (!connection.Announced)
+        {
+            Interlocked.Decrement(ref _disconnecting); // the host never heard of it, so there's nothing to say goodbye to
+            return;
         }
         // never call the host from here: a failed send gets us here inside Send, with SendLock and maybe the host's own
         // locks held, and an OnDisconnect that wants one of those would hang both threads
-        ThreadPool.UnsafeQueueUserWorkItem(RaiseDisconnect, connection, false);
+        _disconnects.Add(connection);
     }
 
     private void RaiseDisconnect(ChtConnection connection)
@@ -515,7 +542,7 @@ public sealed class ChtServer : IDisposable
     #endregion
 
     #region Listen check
-    // every so often connect to our own port from 127.0.0.1 and make sure the accept loop picks it up. if it doesn't,
+    // every so often connect to our own port from this PC and make sure the accept loop picks it up. if it doesn't,
     // log why and reopen the port. otherwise a stuck listener just sits there and nobody new can log in
     private void CheckListening()
     {
@@ -553,14 +580,14 @@ public sealed class ChtServer : IDisposable
     private bool Probe(out string? problem)
     {
         problem = null;
-        var loopback = Options.EndPoint.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Loopback : IPAddress.Loopback;
-        using var probe = new Socket(loopback.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-        probe.Bind(new IPEndPoint(loopback, 0));
+        var address = ProbeAddress;
+        using var probe = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+        probe.Bind(new IPEndPoint(address, 0));
         var localPort = ((IPEndPoint)probe.LocalEndPoint!).Port;
         _probePorts[localPort] = 0;
         try
         {
-            var connect = probe.BeginConnect(new IPEndPoint(loopback, Port), null, null);
+            var connect = probe.BeginConnect(new IPEndPoint(address, Port), null, null);
             if (!connect.AsyncWaitHandle.WaitOne(ProbeConnectMs))
             {
                 problem = "a test connection from this PC got no answer in " + ProbeConnectMs / 1000 + " s";
@@ -592,8 +619,22 @@ public sealed class ChtServer : IDisposable
         }
     }
 
+    // where the check connects to, and from. A port opened on every address answers on 127.0.0.1. A port opened on one
+    // address, like 192.168.1.5 on a PC with two network cards, only answers there: asking 127.0.0.1 would always fail and
+    // the port would be reopened every 30 seconds for nothing
+    private IPAddress ProbeAddress
+    {
+        get
+        {
+            var bound = Options.EndPoint.Address;
+            if (bound.Equals(IPAddress.Any)) return IPAddress.Loopback;
+            if (bound.Equals(IPAddress.IPv6Any)) return IPAddress.IPv6Loopback;
+            return bound;
+        }
+    }
+
     private bool IsProbe(IPEndPoint remote) =>
-        !_probePorts.IsEmpty && IPAddress.IsLoopback(remote.Address) && _probePorts.TryRemove(remote.Port, out _);
+        !_probePorts.IsEmpty && remote.Address.Equals(ProbeAddress) && _probePorts.TryRemove(remote.Port, out _);
 
     /// <summary>Runs the listen check now (for tests and admin tools). True when the port accepted a test connection.</summary>
     public bool CheckListeningNow(out string? problem) => Probe(out problem);

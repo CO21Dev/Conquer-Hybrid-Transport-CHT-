@@ -10,7 +10,7 @@ namespace CHT;
 /// Life of a connection: the server accepts it, runs <see cref="ChtServer.OnConnect"/> and the pipeline's handshake,
 /// then starts reading. Each read goes through the <see cref="Pipeline"/> (or to <see cref="ChtServer.OnReceive"/>),
 /// one at a time and in order. <see cref="Send"/> may be called from any thread. When it closes, for whatever reason
-/// and however many threads notice, <see cref="ChtServer.OnDisconnect"/> runs once, on a pool thread, after any packet
+/// and however many threads notice, <see cref="ChtServer.OnDisconnect"/> runs once, on a thread of its own, after any packet
 /// of this client that was being handled has finished.
 /// </para>
 /// <para>
@@ -41,6 +41,7 @@ public class ChtConnection
     internal string? CountedIp;
     internal bool CountedTotal;
     internal int Released;
+    internal bool Listed, Announced; // it's on the server's list and counted; OnConnect was called for it
 
     internal ChtConnection(ChtServer server, Socket socket, IPEndPoint remoteEndPoint)
         : this(server, socket, remoteEndPoint, socketReads: true)

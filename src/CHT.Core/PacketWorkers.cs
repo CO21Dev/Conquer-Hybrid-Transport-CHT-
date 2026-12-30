@@ -99,15 +99,14 @@ public sealed class PacketWorkers : IDisposable
     /// <summary>
     /// The client is done (call it from <see cref="ChtServer.OnDisconnect"/>). Packets it still had waiting are dropped,
     /// and <paramref name="last"/> runs on the client's worker once the packet it may be running now has finished, so
-    /// your logout never overlaps one of its packets. Without a worker yet (it never sent a packet), or after
-    /// <see cref="Stop"/>, <paramref name="last"/> runs right here.
+    /// your logout never overlaps one of its packets. Without a worker yet (it never sent a packet), or once the
+    /// client's worker has ended after <see cref="Stop"/>, <paramref name="last"/> runs right here.
     /// </summary>
     public void Finish(ChtConnection connection, Action<ChtConnection>? last = null)
     {
         var seat = Volatile.Read(ref connection.WorkerSeat);
-        if (seat == null || _stopping)
+        if (seat == null)
         {
-            if (seat != null && !seat.Finished) { seat.Finished = true; _workers[seat.Worker].Detach(); }
             Run(last, connection);
             return;
         }
@@ -178,7 +177,7 @@ public sealed class PacketWorkers : IDisposable
         private readonly int _index;
         private readonly Queue<Item> _queue = new();
         private readonly Thread _thread;
-        private bool _closed; // under the queue's lock
+        private bool _closed, _ended; // under the queue's lock
         private int _connections;
         private long _lastSlowLog;
 
@@ -202,16 +201,23 @@ public sealed class PacketWorkers : IDisposable
         {
             lock (_queue)
             {
-                if (_closed)
+                // while a stopped worker is still finishing its queue a goodbye goes in line like always: run here, it
+                // could overlap the packet the worker is busy with. Packets are dropped from the moment it's stopped
+                if (item.Data == null ? !_ended : !_closed)
                 {
-                    // stopped: a packet is dropped; a goodbye still runs, here
-                    if (item.Data != null) ArrayPool<byte>.Shared.Return(item.Data);
-                    else { Detach(); _owner.Run(item.Last, item.Connection); }
+                    _queue.Enqueue(item);
+                    if (_queue.Count == 1) Monitor.Pulse(_queue);
                     return;
                 }
-                _queue.Enqueue(item);
-                if (_queue.Count == 1) Monitor.Pulse(_queue);
             }
+            if (item.Data != null)
+            {
+                ArrayPool<byte>.Shared.Return(item.Data);
+                return;
+            }
+            // the worker's thread is gone, so nothing of this client can be running: say goodbye here
+            Detach();
+            _owner.Run(item.Last, item.Connection);
         }
 
         public void Close()
@@ -234,7 +240,11 @@ public sealed class PacketWorkers : IDisposable
                 {
                     while (_queue.Count == 0)
                     {
-                        if (_closed) return; // closed and empty: done
+                        if (_closed) // closed and empty: done
+                        {
+                            _ended = true;
+                            return;
+                        }
                         Monitor.Wait(_queue);
                     }
                     item = _queue.Dequeue();
@@ -249,7 +259,9 @@ public sealed class PacketWorkers : IDisposable
                 Interlocked.Decrement(ref seat.Queued);
                 try
                 {
-                    if (!seat.Finished)
+                    // a client that was kicked while these waited: what it sent doesn't count anymore, the same as
+                    // without workers (PacketPipeline stops at the kick too)
+                    if (!seat.Finished && item.Connection.Alive && !item.Connection.Closing)
                         Handle(item);
                 }
                 finally

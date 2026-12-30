@@ -18,6 +18,9 @@ public sealed class ConnectionGuard : IDisposable
     private readonly Timer _minuteTimer;
     private volatile (uint Network, uint Mask)[] _trusted = Array.Empty<(uint, uint)>();
     private int _total;
+    // a flood of refused connections shouldn't become a flood of log lines: each one is a write to the console or a file
+    private const int MostLinesPerMinute = 20;
+    private int _lines;
 
     internal ConnectionGuard(ChtServerOptions options)
     {
@@ -150,14 +153,18 @@ public sealed class ConnectionGuard : IDisposable
 
     private void Note(string address, string why)
     {
-        _options.Log.Event(_options.Name + ": " + address + " refused: " + why + ".");
+        if (Interlocked.Increment(ref _lines) <= MostLinesPerMinute)
+            _options.Log.Event(_options.Name + ": " + address + " refused: " + why + ".");
         try { Limited?.Invoke(address, why); }
         catch (Exception e) { _options.Log.Error("ERROR IN Limited HANDLER ON " + _options.Name, e); }
     }
 
-    private void NewMinute()
+    internal void NewMinute()
     {
         _recent = new ConcurrentDictionary<string, int>();
+        var leftOut = Interlocked.Exchange(ref _lines, 0) - MostLinesPerMinute;
+        if (leftOut > 0)
+            _options.Log.Event(_options.Name + ": " + leftOut + " more refusals in the last minute, not logged one by one.");
         var now = Environment.TickCount64;
         foreach (var blocked in _blockedUntil)
             if (blocked.Value <= now)
